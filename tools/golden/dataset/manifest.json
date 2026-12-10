@@ -1,0 +1,208 @@
+{
+  "format_version": 1,
+  "created_at": "2026-12-10T13:08:31Z",
+  "capture": {
+    "mode": "managed",
+    "base_url": "http://127.0.0.1:18080",
+    "server_argv": [
+      "/content/llama-prebuilt/llama-b13122/llama-server",
+      "-m",
+      "/content/ora/Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18080",
+      "-c",
+      "131072",
+      "-np",
+      "1",
+      "-ngl",
+      "99",
+      "--kv-offload",
+      "-ctk",
+      "q8_0",
+      "-ctv",
+      "q8_0",
+      "-fa",
+      "on"
+    ],
+    "ctx_size": 131072,
+    "ngl": 99,
+    "parallel_slots": 1,
+    "kv_offload": true,
+    "kv_cache_types": {
+      "k": "q8_0",
+      "v": "q8_0"
+    },
+    "flash_attn": "on",
+    "top_k_logprobs": 20,
+    "sampling": {
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "repeat_penalty": 1.0,
+      "seed": 42
+    },
+    "bos_handling": "raw prompts tokenized with add_special=true; chat prompts tokenized from template output with add_special=false"
+  },
+  "reference": {
+    "binary": "/content/llama-prebuilt/llama-b13122/llama-server",
+    "version_output": "version: 1.1.1-dev (build 13122, commit afb813765)",
+    "build_info": "b13122-afb813765",
+    "git": null
+  },
+  "model": {
+    "files": [
+      {
+        "name": "Qwen4-35B-A3B-Ora-2.6bpw-00001-of-00002.gguf",
+        "size_bytes": 11868602656,
+        "sha256": "76d60580d7a213024e579e729b12a2d9405ed359b08aa3073ef8094617738558"
+      },
+      {
+        "name": "Qwen4-35B-A3B-Ora-2.6bpw-00002-of-00002.gguf",
+        "size_bytes": 11520258240,
+        "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+      }
+    ],
+    "hashed": true
+  },
+  "suites": {
+    "long_context": {
+      "file": "long_context.jsonl",
+      "sha256": "49567a1f0a40a135264c7437ff9b9946d22c95d157d1ab667e581f6d8481234c",
+      "entries": 3
+    },
+    "smoke_chat": {
+      "file": "smoke_chat.jsonl",
+      "sha256": "039f59d24927b68edc573fc0ad0dd34cceca7761f7af05446ff750ec0ac67492",
+      "entries": 7
+    },
+    "smoke_raw": {
+      "file": "smoke_raw.jsonl",
+      "sha256": "80cb8e181f74b98940df5ea65c61a5622bada217257faee1a51c8f871528d127",
+      "entries": 5
+    }
+  },
+  "entries": [
+    {
+      "id": "long-needle-8k",
+      "suite": "long_context",
+      "kind": "raw",
+      "prompt_tokens": 7538,
+      "generated_tokens": 48,
+      "finish_reason": "limit"
+    },
+    {
+      "id": "long-needle-32k",
+      "suite": "long_context",
+      "kind": "raw",
+      "prompt_tokens": 30003,
+      "generated_tokens": 8,
+      "finish_reason": "eos"
+    },
+    {
+      "id": "long-chat-recall",
+      "suite": "long_context",
+      "kind": "chat",
+      "prompt_tokens": 11070,
+      "generated_tokens": 20,
+      "finish_reason": "stop"
+    },
+    {
+      "id": "chat-math-arith",
+      "suite": "smoke_chat",
+      "kind": "chat",
+      "prompt_tokens": 48,
+      "generated_tokens": 75,
+      "finish_reason": "stop"
+    },
+    {
+      "id": "chat-math-word",
+      "suite": "smoke_chat",
+      "kind": "chat",
+      "prompt_tokens": 71,
+      "generated_tokens": 115,
+      "finish_reason": "stop"
+    },
+    {
+      "id": "chat-code-fib",
+      "suite": "smoke_chat",
+      "kind": "chat",
+      "prompt_tokens": 59,
+      "generated_tokens": 160,
+      "finish_reason": "length"
+    },
+    {
+      "id": "chat-code-explain",
+      "suite": "smoke_chat",
+      "kind": "chat",
+      "prompt_tokens": 55,
+      "generated_tokens": 128,
+      "finish_reason": "length"
+    },
+    {
+      "id": "chat-reasoning-count",
+      "suite": "smoke_chat",
+      "kind": "chat",
+      "prompt_tokens": 49,
+      "generated_tokens": 96,
+      "finish_reason": "length"
+    },
+    {
+      "id": "chat-multi-turn",
+      "suite": "smoke_chat",
+      "kind": "chat",
+      "prompt_tokens": 66,
+      "generated_tokens": 77,
+      "finish_reason": "stop"
+    },
+    {
+      "id": "chat-capital",
+      "suite": "smoke_chat",
+      "kind": "chat",
+      "prompt_tokens": 35,
+      "generated_tokens": 18,
+      "finish_reason": "stop"
+    },
+    {
+      "id": "raw-capital",
+      "suite": "smoke_raw",
+      "kind": "raw",
+      "prompt_tokens": 5,
+      "generated_tokens": 32,
+      "finish_reason": "limit"
+    },
+    {
+      "id": "raw-arith-fewshot",
+      "suite": "smoke_raw",
+      "kind": "raw",
+      "prompt_tokens": 50,
+      "generated_tokens": 48,
+      "finish_reason": "limit"
+    },
+    {
+      "id": "raw-code-fib",
+      "suite": "smoke_raw",
+      "kind": "raw",
+      "prompt_tokens": 46,
+      "generated_tokens": 128,
+      "finish_reason": "limit"
+    },
+    {
+      "id": "raw-counting",
+      "suite": "smoke_raw",
+      "kind": "raw",
+      "prompt_tokens": 38,
+      "generated_tokens": 64,
+      "finish_reason": "limit"
+    },
+    {
+      "id": "raw-json",
+      "suite": "smoke_raw",
+      "kind": "raw",
+      "prompt_tokens": 27,
+      "generated_tokens": 64,
+      "finish_reason": "limit"
+    }
+  ]
+}
