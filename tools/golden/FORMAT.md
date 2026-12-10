@@ -39,7 +39,7 @@ suite name is the file stem. Entry ids must be unique across all suites.
 | `prompt` | raw (alt.) | literal prompt string |
 | `prompt_parts` | raw (alt.) | list of parts, see below |
 | `n_predict` | no | max generated tokens, 1–4096 (default 128 chat / 64 raw) |
-| `ctx_size` | no | advisory minimum server context for this entry (informational; the server is launched once with `--ctx-size`) |
+| `ctx_size` | no | advisory minimum server context for this entry (informational; the server is launched once with `--ctx-size`). An entry whose prompt + generation exceeds the effective context size fails the capture — context-truncated entries are never committed as golden |
 | `seed` | no | per-entry seed override (default: capture flag, 42) |
 
 Part objects (used by `prompt_parts`, and by chat `content` as
@@ -77,7 +77,7 @@ One JSON object per line, `schema_version: 1`:
 | `rendered_prompt` | the exact prompt string the reference consumed (chat-template output for chat entries, `prompt_text` for raw) |
 | `prompt_sha256` | SHA-256 of `rendered_prompt` (UTF-8) — cheap identity check before replay |
 | `prompt_token_ids` | reference tokenizer ids for `rendered_prompt`. This is the input Tasks 13/18 replay: raw token ids, no local tokenizer involved |
-| `ctx_size` | server context size used for the capture |
+| `ctx_size` | effective per-slot server context size used for the capture (managed: `--ctx-size`; attached: reported by `/props`, else `null`) |
 | `n_predict_requested` | requested cap for this entry |
 | `sampling` | `{temperature: 0.0, top_k: 1, top_p: 1.0, repeat_penalty: 1.0, seed}` actually used |
 | `generated_text` | reference completion text |
@@ -89,10 +89,17 @@ One JSON object per line, `schema_version: 1`:
 BOS handling (recorded in the manifest): raw prompts are tokenized with
 `add_special=true` (matching a string prompt submitted to llama.cpp);
 chat prompts are tokenized from the template output with
-`add_special=false` (template output already carries special tokens).
+`add_special=false` (template output already carries special tokens),
+with `add_generation_prompt=true` pinned explicitly on `/apply-template`.
 Raw capture then submits `prompt_token_ids` (not the string) to
 `/completion`, so the recorded ids are byte-for-byte what the reference
-consumed.
+consumed. Chat capture cannot submit ids directly (the chat endpoint
+re-renders internally), so every chat entry is verified after capture by
+replaying its recorded `prompt_token_ids` through `/completion` and
+requiring the greedy stream to reproduce the chat stream token-for-token;
+a mismatch (e.g. a BOS difference) fails the capture. The committed
+b13122 dataset predates this replay check (captured 2026-12-10); the next
+re-capture at a new pin will include it.
 
 ### Logits vs top-k log-probabilities
 
@@ -118,7 +125,7 @@ not full logits. Consequences for consumers:
 |---|---|
 | `format_version` | `1` |
 | `created_at` | UTC capture time (ISO-8601 `...Z`) |
-| `capture` | mode, base URL, exact server argv (managed mode), `ctx_size`, `ngl`, `parallel_slots`, `kv_offload`, `top_k_logprobs`, pinned sampling, BOS handling |
+| `capture` | mode, base URL, `top_k_logprobs`, pinned sampling (`seed` is the capture default; per-entry overrides live in each record), BOS handling. Managed mode additionally records the exact server argv plus `ctx_size`/`slot_ctx_size`, `ngl`, `parallel_slots`, `kv_offload`, `kv_cache_types`, `flash_attn`. Attached mode records only what `/props` actually reports (`slot_ctx_size`, `parallel_slots`, and `ctx_size` = their product when both are known); fields `/props` does not expose (`ngl`, `kv_offload`, `kv_cache_types`, `flash_attn`, `server_argv`) are `null` — never CLI defaults assumed for a server this tool did not launch |
 | `reference.binary` | path of the `llama-server` binary used |
 | `reference.version_output` | first line of `<binary> --version` |
 | `reference.build_info` | `build_info`/`system_info` from the server `/props` endpoint, when available |
@@ -145,7 +152,12 @@ The capture is only meaningful if the reference run is reproducible:
   every flag actually used is recorded verbatim in the manifest argv;
 - per-request `cache_prompt: false` (no cross-entry prompt-cache reuse);
 - prompts replayed as recorded token ids (raw), chat via the model's own
-  template as rendered by the reference (`/apply-template`).
+  template as rendered by the reference (`/apply-template`), verified by
+  `/completion` replay of the recorded ids (see BOS handling above);
+- hard failures, not warnings: an entry exceeding the effective context
+  size, a top-logprob list whose length differs from the requested top-k,
+  a generated token absent from its own top-k, or an empty generation all
+  abort the capture rather than committing a degraded oracle entry.
 
 ## Pinning the reference
 
@@ -189,6 +201,9 @@ Task 24 reads `manifest.json` + the suite `.jsonl` files and, per entry:
 2. replays `prompt_token_ids` through the engine under test;
 3. compares the engine's greedy stream to `generated_tokens[].token_id`
    (top-1 match rate) and its per-token log-probabilities to the stored
-   top-k (KL over the top-k union + tail bucket, per above).
+   top-k (KL over the top-k union + tail bucket, per above). Entries with
+   `finish_reason` `length`/`limit` were truncated by `n_predict_requested`
+   mid-stream: compare the common prefix (up to the shorter stream) rather
+   than requiring the engine to stop at the same point.
 
 Nothing in the dataset requires llama.cpp at consume time.

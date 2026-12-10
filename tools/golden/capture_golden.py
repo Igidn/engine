@@ -194,7 +194,11 @@ class Server:
         return tokens
 
     def apply_template(self, messages):
-        resp = self.request("POST", "/apply-template", {"messages": messages})
+        # add_generation_prompt defaults to true on both /apply-template and
+        # /v1/chat/completions; pin it explicitly so a server default change
+        # cannot silently diverge the rendered prompt from the chat request.
+        resp = self.request("POST", "/apply-template",
+                            {"messages": messages, "add_generation_prompt": True})
         prompt = resp.get("prompt")
         if not isinstance(prompt, str):
             raise CaptureError(f"/apply-template response has no 'prompt' string: {str(resp)[:500]}")
@@ -205,7 +209,7 @@ class Server:
 # Per-entry capture
 # --------------------------------------------------------------------------
 
-def normalize_top(top_list, entry_id):
+def normalize_top(top_list, entry_id, expected=None):
     out = []
     for item in top_list or []:
         if "id" not in item or "logprob" not in item:
@@ -214,7 +218,65 @@ def normalize_top(top_list, entry_id):
                 "reference server version does not match FORMAT.md assumptions"
             )
         out.append({"token_id": item["id"], "logprob": float(item["logprob"])})
+    if expected is not None and len(out) != expected:
+        raise CaptureError(
+            f"entry {entry_id!r}: expected {expected} top logprobs per token, "
+            f"got {len(out)}; the server is not honoring the requested top-k "
+            "(its KL signal would be silently degraded)"
+        )
     return out
+
+
+def check_prompt_fits_ctx(entry_id, prompt_ids, ctx_size):
+    if ctx_size is not None and len(prompt_ids) >= ctx_size:
+        raise CaptureError(
+            f"entry {entry_id!r}: prompt alone is {len(prompt_ids)} tokens, "
+            f"not below the effective context size {ctx_size}; refusing to "
+            "capture a context-truncated entry as golden"
+        )
+
+
+def check_token_in_top(entry_id, token_id, top_logprobs):
+    # Greedy (temperature 0, top_k 1) sampling picks the argmax, so the
+    # generated token must be present in its own pre-sampling top-k.
+    if top_logprobs and token_id not in {t["token_id"] for t in top_logprobs}:
+        raise CaptureError(
+            f"entry {entry_id!r}: generated token {token_id} absent from its "
+            "top logprobs; token/probability misalignment in server response"
+        )
+
+
+def verify_chat_prompt_ids(server: Server, entry_id, prompt_ids, expected_ids, *, seed):
+    """Prove the recorded chat prompt ids reproduce the chat generation.
+
+    The chat endpoint re-renders and re-tokenizes internally, so the ids from
+    /apply-template + /tokenize are only inferred to be what it consumed.
+    Replaying those exact ids through /completion (greedy, same seed) must
+    reproduce the chat token stream token-for-token; any mismatch (e.g. a
+    BOS difference) fails the capture instead of committing a silently
+    invalid oracle entry. Tasks 13/18 replay prompt_token_ids, so this
+    equivalence is what makes chat entries valid replay inputs.
+    """
+    resp = server.request("POST", "/completion", {
+        "prompt": prompt_ids,
+        "n_predict": len(expected_ids),
+        "temperature": PINNED_SAMPLING["temperature"],
+        "top_k": PINNED_SAMPLING["top_k"],
+        "top_p": PINNED_SAMPLING["top_p"],
+        "repeat_penalty": PINNED_SAMPLING["repeat_penalty"],
+        "seed": seed,
+        "n_probs": 1,
+        "cache_prompt": False,
+        "stream": False,
+    })
+    replay_ids = resp.get("tokens") or [i.get("id") for i in resp.get("completion_probabilities") or []]
+    if replay_ids != expected_ids:
+        raise CaptureError(
+            f"entry {entry_id!r}: recorded prompt_token_ids do not reproduce the "
+            f"chat generation via /completion replay (chat={expected_ids!r}, "
+            f"replay={replay_ids!r}); refusing to commit an entry whose replay "
+            "input differs from what the reference consumed"
+        )
 
 
 def capture_chat(server: Server, entry, *, top_k_logprobs, seed, ctx_size):
@@ -223,6 +285,7 @@ def capture_chat(server: Server, entry, *, top_k_logprobs, seed, ctx_size):
     rendered = server.apply_template(messages)
     # Template output already carries BOS/special tokens; do not add another BOS.
     prompt_ids = server.tokenize(rendered, add_special=False)
+    check_prompt_fits_ctx(entry["id"], prompt_ids, ctx_size)
     n_predict = entry.get("n_predict", DEFAULT_N_PREDICT["chat"])
     resp = server.request("POST", "/v1/chat/completions", {
         "messages": messages,
@@ -244,6 +307,8 @@ def capture_chat(server: Server, entry, *, top_k_logprobs, seed, ctx_size):
         reasoning_text = choice["message"].get("reasoning_content")
     except (KeyError, IndexError, TypeError) as e:
         raise CaptureError(f"entry {entry['id']!r}: unexpected chat response shape: {e}") from e
+    if not content:
+        raise CaptureError(f"entry {entry['id']!r}: chat response has no generated tokens")
     tokens = []
     for item in content:
         if "id" not in item:
@@ -251,13 +316,17 @@ def capture_chat(server: Server, entry, *, top_k_logprobs, seed, ctx_size):
                 f"entry {entry['id']!r}: chat logprobs item lacks token 'id' ({item!r}); "
                 "reference server version does not match FORMAT.md assumptions"
             )
+        top = normalize_top(item.get("top_logprobs"), entry["id"], expected=top_k_logprobs)
+        check_token_in_top(entry["id"], item["id"], top)
         tokens.append({
             "token_id": item["id"],
             "text": item.get("token", ""),
             "bytes": item.get("bytes"),
             "logprob": float(item["logprob"]) if "logprob" in item else None,
-            "top_logprobs": normalize_top(item.get("top_logprobs"), entry["id"]),
+            "top_logprobs": top,
         })
+    verify_chat_prompt_ids(server, entry["id"], prompt_ids,
+                           [t["token_id"] for t in tokens], seed=seed)
     return {
         "rendered_prompt": rendered,
         "prompt_token_ids": prompt_ids,
@@ -279,6 +348,7 @@ def capture_raw(server: Server, entry, *, top_k_logprobs, seed, ctx_size):
     # exactly the ids sent. add_special=True: BOS handling matches a string
     # prompt submitted to llama.cpp CLI/server (recorded in the manifest).
     prompt_ids = server.tokenize(prompt_text, add_special=True)
+    check_prompt_fits_ctx(entry["id"], prompt_ids, ctx_size)
     n_predict = entry.get("n_predict", DEFAULT_N_PREDICT["raw"])
     resp = server.request("POST", "/completion", {
         "prompt": prompt_ids,
@@ -318,12 +388,14 @@ def capture_raw(server: Server, entry, *, top_k_logprobs, seed, ctx_size):
             raise CaptureError(
                 f"entry {entry['id']!r}: token/probability id mismatch: {tok_id} vs {item.get('id')!r}"
             )
+        top = normalize_top(item.get("top_logprobs"), entry["id"], expected=top_k_logprobs)
+        check_token_in_top(entry["id"], tok_id, top)
         tokens.append({
             "token_id": tok_id,
             "text": item.get("token", ""),
             "bytes": item.get("bytes"),
             "logprob": float(item["logprob"]) if "logprob" in item else None,
-            "top_logprobs": normalize_top(item.get("top_logprobs"), entry["id"]),
+            "top_logprobs": top,
         })
     return {
         "rendered_prompt": prompt_text,
@@ -467,8 +539,6 @@ def main(argv=None):
         print(f"error: output dir {out_dir} exists and is non-empty; "
               "pass --force to overwrite the golden dataset", file=sys.stderr)
         return 2
-    if args.base_url and args.model and not args.skip_model_hash:
-        pass  # hashing an attached-mode model is allowed (still recorded)
     if not args.base_url and not args.model:
         print("error: either --model (managed server) or --base-url (attached server) is required",
               file=sys.stderr)
@@ -520,13 +590,32 @@ def main(argv=None):
         server = Server(base_url, args.request_timeout)
         server.wait_healthy()
 
-        # Server-reported build info, when available (newer llama.cpp).
-        build_info = None
+        # Server-reported info, when available (newer llama.cpp). In attached
+        # mode this is the only provenance source: /props reports the slot
+        # context size and slot count, but not KV-offload/cache-type/flash-attn,
+        # so those are recorded as null (unknown) rather than assumed from
+        # CLI defaults. Managed mode records the exact argv instead.
+        props = {}
         try:
-            props = server.request("GET", "/props")
-            build_info = props.get("build_info") or props.get("system_info")
+            props = server.request("GET", "/props") or {}
         except CaptureError:
             pass
+        build_info = props.get("build_info") or props.get("system_info")
+        managed = server_argv is not None
+        slot_ctx = None
+        total_slots = props.get("total_slots")
+        if not isinstance(total_slots, int) or isinstance(total_slots, bool):
+            total_slots = None
+        dgs = props.get("default_generation_settings")
+        if isinstance(dgs, dict) and isinstance(dgs.get("n_ctx"), int):
+            slot_ctx = dgs["n_ctx"]
+        # Effective per-request context cap: managed launches one slot, so
+        # --ctx-size is the slot size; attached, only the reported slot size
+        # is a fact (None = unknown, overflow checks are then skipped and
+        # records carry ctx_size: null rather than a guessed number).
+        effective_slot_ctx = args.ctx_size if managed else slot_ctx
+        attached_total_ctx = (slot_ctx * total_slots
+                              if slot_ctx is not None and total_slots is not None else None)
 
         if out_dir.exists() and args.force:
             shutil.rmtree(out_dir)
@@ -543,21 +632,24 @@ def main(argv=None):
                 seed = entry.get("seed", args.seed)
                 if entry["kind"] == "chat":
                     result = capture_chat(server, entry, top_k_logprobs=args.top_k_logprobs,
-                                          seed=seed, ctx_size=args.ctx_size)
+                                          seed=seed, ctx_size=effective_slot_ctx)
                 else:
                     result = capture_raw(server, entry, top_k_logprobs=args.top_k_logprobs,
-                                         seed=seed, ctx_size=args.ctx_size)
+                                         seed=seed, ctx_size=effective_slot_ctx)
                 needed = len(result["prompt_token_ids"]) + len(result["generated_tokens"])
-                if needed > args.ctx_size:
-                    print(f"warning: entry {entry['id']!r} used {needed} tokens > "
-                          f"--ctx-size {args.ctx_size}; reference run was truncated by context",
-                          file=sys.stderr)
+                if effective_slot_ctx is not None and needed > effective_slot_ctx:
+                    raise CaptureError(
+                        f"entry {entry['id']!r} used {needed} tokens > effective "
+                        f"context size {effective_slot_ctx}; refusing to commit a "
+                        "context-truncated entry as golden (raise --ctx-size "
+                        "or fix the entry's ctx_size)"
+                    )
                 record = {
                     "schema_version": FORMAT_VERSION,
                     "id": entry["id"],
                     "suite": name,
                     "kind": entry["kind"],
-                    "ctx_size": args.ctx_size,
+                    "ctx_size": effective_slot_ctx,
                     "n_predict_requested": entry.get("n_predict", DEFAULT_N_PREDICT[entry["kind"]]),
                     "sampling": {**PINNED_SAMPLING, "seed": seed},
                     "prompt_sha256": hashlib.sha256(
@@ -603,27 +695,50 @@ def main(argv=None):
             binary_path = server_argv[0]
             version_output = binary_version(Path(binary_path))
             git_info = detect_git_commit(Path(binary_path))
-        elif not args.base_url:
-            binary_path = args.server_bin
 
-        manifest = {
-            "format_version": FORMAT_VERSION,
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "capture": {
-                "mode": "managed" if server_argv else "attached",
+        if managed:
+            capture_info = {
+                "mode": "managed",
                 "base_url": base_url,
                 "server_argv": server_argv,
                 "ctx_size": args.ctx_size,
+                "slot_ctx_size": args.ctx_size,
                 "ngl": args.ngl,
                 "parallel_slots": 1,
                 "kv_offload": True,
                 "kv_cache_types": {"k": args.cache_type_k, "v": args.cache_type_v},
                 "flash_attn": args.flash_attn,
-                "top_k_logprobs": args.top_k_logprobs,
-                "sampling": {**PINNED_SAMPLING, "seed": args.seed},
-                "bos_handling": "raw prompts tokenized with add_special=true; "
-                                "chat prompts tokenized from template output with add_special=false",
-            },
+            }
+        else:
+            # Attached: record only what /props actually reported; fields it
+            # does not expose (ngl, kv_offload, cache types, flash-attn) are
+            # null, never the CLI defaults for a server we did not launch.
+            capture_info = {
+                "mode": "attached",
+                "base_url": base_url,
+                "server_argv": None,
+                "ctx_size": attached_total_ctx,
+                "slot_ctx_size": slot_ctx,
+                "ngl": None,
+                "parallel_slots": total_slots,
+                "kv_offload": None,
+                "kv_cache_types": None,
+                "flash_attn": None,
+            }
+        capture_info.update({
+            "top_k_logprobs": args.top_k_logprobs,
+            # Default seed only; per-entry overrides are in each record.
+            "sampling": {**PINNED_SAMPLING, "seed": args.seed},
+            "bos_handling": "raw prompts tokenized with add_special=true; "
+                            "chat prompts tokenized from template output with "
+                            "add_special=false, then verified by /completion "
+                            "replay of the recorded ids (capture_chat)",
+        })
+
+        manifest = {
+            "format_version": FORMAT_VERSION,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "capture": capture_info,
             "reference": {
                 "binary": binary_path,
                 "version_output": version_output,
