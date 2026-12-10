@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -173,6 +174,44 @@ void test_config_file() {
     CHECK_THROWS(load({"--config", "/nonexistent/engine.cfg"}));
 }
 
+void test_overflow_and_file_validation() {
+    // Overflow must saturate and fail validation, never wrap to a fitting size.
+    {
+        engine::EngineConfig cfg;
+        cfg.gpu_pool_tokens = (1ULL << 60);  // * 10880 would wrap to 0 unchecked
+        const auto budget = engine::compute_budget(cfg);
+        CHECK(budget.gpu_kv_bytes == std::numeric_limits<std::uint64_t>::max());
+        CHECK(budget.reserve == 0);
+        CHECK(!engine::validate_config(cfg).empty());
+        CHECK_THROWS(load({"--gpu-pool-tokens", "1152921504606846976"}));
+    }
+    CHECK_THROWS(load({"--host-pool-bytes", "18446744073709551615GiB"}));
+    {  // GDN product saturates too.
+        const auto budget = engine::compute_budget(engine::EngineConfig{},
+                                                   std::numeric_limits<std::uint64_t>::max(), 2);
+        CHECK(budget.gdn_state_bytes == std::numeric_limits<std::uint64_t>::max());
+        CHECK(budget.reserve == 0);
+    }
+    // load_config_from_file enforces the same hard caps as load_config.
+    const auto bad = std::filesystem::temp_directory_path() / "engine_task1_bad.cfg";
+    {
+        std::ofstream out(bad);
+        out << "shape=standard\nhost_pool_bytes=30GiB\nchunked_prefill_tokens=8\n"
+               "api_port=70000\ngpu_pool_tokens=100000000\n";
+    }
+    CHECK_THROWS(engine::load_config_from_file(bad));
+    std::filesystem::remove(bad);
+    // "--key=" is an empty value, not a missing one: it must not consume the
+    // next argv token.
+    {
+        const auto cfg = load({"--model=", "--shape", "standard"});
+        CHECK(cfg.model_path.empty());
+        CHECK(cfg.shape == engine::Shape::Standard);
+    }
+    CHECK_THROWS(load({"--api-port=", "--shape", "standard"}));
+    CHECK_THROWS(load({"--config="}));
+}
+
 }  // namespace
 
 int main() {
@@ -180,6 +219,7 @@ int main() {
     test_shapes_and_dtypes();
     test_cli_flags_and_errors();
     test_config_file();
+    test_overflow_and_file_validation();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

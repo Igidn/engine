@@ -1,12 +1,18 @@
 cmake_minimum_required(VERSION 3.20)
 
-# HTTP library decision (Task 1, for Task 22): cpp-httplib.
-# Rationale: single-header, header-only integration (vendored or fetched,
-# no ABI/link surface beyond std::thread), built-in chunked/SSE streaming
-# needed by the OpenAI-compatible handlers, no mandatory TLS dependency
-# (OpenSSL stays optional), and a small auditable surface compared with
-# Drogon/Boost.Beast. Task 22 vendors it under src/api/ (or FetchContent)
-# and must not re-litigate this choice without amending Task 1.
+# Emit build/compile_commands.json so clangd (and other LSPs) see the real
+# C++20 standard and include paths (-Isrc) instead of guessing C-mode flags.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# HTTP library decision (Task 1, for Task 22): cpp-httplib, vendored.
+# Rationale: single-header, header-only integration (no ABI/link surface
+# beyond std::thread), built-in chunked/SSE streaming needed by the
+# OpenAI-compatible handlers, no mandatory TLS dependency (OpenSSL stays
+# optional), and a small auditable surface compared with Drogon/Boost.Beast.
+# Vendored at third_party/cpp-httplib/ (httplib.h + LICENSE, version 0.18.5,
+# upstream https://github.com/yhirose/cpp-httplib, MIT) and exposed as the
+# httplib::httplib INTERFACE target below; Task 22 links it and must not
+# re-litigate this choice without amending Task 1.
 #
 # CUDA is enabled opportunistically: on the target (Colab T4, Linux+CUDA
 # toolkit) the build is C++20+CUDA -arch=sm_75 for every .cu target added
@@ -49,6 +55,13 @@ target_include_directories(engine_config PUBLIC src)
 target_compile_options(engine_config PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
+# Vendored cpp-httplib (see decision note at top). Header-only INTERFACE
+# target; consumers (Task 22) link httplib::httplib and #include <httplib.h>.
+add_library(httplib INTERFACE)
+add_library(httplib::httplib ALIAS httplib)
+target_include_directories(httplib INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib)
+target_compile_features(httplib INTERFACE cxx_std_20)
 
 include(CTest)
 if(BUILD_TESTING)

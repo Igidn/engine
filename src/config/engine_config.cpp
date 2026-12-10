@@ -2,6 +2,8 @@
 
 #include <charconv>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -51,7 +53,11 @@ std::uint64_t parse_bytes(std::string_view text, std::string_view what) {
         !strip_suffix("MB", mib(1)) && !strip_suffix("GB", gib(1))) {
         // bare bytes
     }
-    return parse_u64(text, what) * multiplier;
+    const std::uint64_t value = parse_u64(text, what);
+    if (multiplier != 0 && value > std::numeric_limits<std::uint64_t>::max() / multiplier)
+        fail(std::string("byte value out of range for ") + std::string(what) + ": '" +
+             std::string(text) + "'");
+    return value * multiplier;
 }
 
 bool parse_bool(std::string_view text, std::string_view what) {
@@ -134,6 +140,15 @@ std::uint64_t shape_default_host_pool(Shape shape) {
                                    : kStandardPinnedPoolDefaultBytes;
 }
 
+// Every public load path (argv and file) must enforce the same hard caps.
+void throw_if_invalid(const EngineConfig& cfg) {
+    if (const auto errors = validate_config(cfg); !errors.empty()) {
+        std::string msg = "invalid engine config:";
+        for (const auto& e : errors) msg += "\n  - " + e;
+        fail(msg);
+    }
+}
+
 }  // namespace
 
 std::string_view to_string(KvTier tier) {
@@ -179,7 +194,9 @@ std::vector<std::string> validate_config(const EngineConfig& cfg) {
     }
 
     const MemoryBudget budget = compute_budget(cfg);
-    if (budget.reserve == 0 && budget.gpu_kv_bytes + kWeightsRuntimeBytes >= kVramTotalBytes)
+    // Subtraction form (kWeightsRuntimeBytes < kVramTotalBytes): the additive
+    // form would wrap when gpu_kv_bytes saturates at UINT64_MAX on overflow.
+    if (budget.gpu_kv_bytes >= kVramTotalBytes - kWeightsRuntimeBytes)
         errors.push_back("gpu_pool_tokens does not fit in VRAM alongside weights+runtime");
     if (cfg.max_logical_ctx > budget.total_logical_tokens)
         errors.push_back("max_logical_ctx exceeds total logical capacity "
@@ -200,6 +217,7 @@ EngineConfig load_config_from_file(const std::filesystem::path& path) {
     bool host_explicit = false;
     parse_config_stream_impl(cfg, in, host_explicit);
     if (!host_explicit) cfg.host_pool_bytes = shape_default_host_pool(cfg.shape);
+    throw_if_invalid(cfg);
     return cfg;
 }
 
@@ -227,15 +245,18 @@ EngineConfig load_config(int argc, const char* const argv[]) {
     // First pass: --config only; file values are then overridden by argv.
     for (std::size_t i = 0; i < args.size(); ++i) {
         std::string_view arg = args[i];
-        std::string_view value;
+        // nullopt = "--config" form (value is the next argv token); an engaged
+        // but empty optional = "--config=" (empty value, must not fall through
+        // to consuming the next token).
+        std::optional<std::string_view> value;
         auto take_value = [&](std::string_view name) -> std::string_view {
-            if (!value.empty()) return value;
+            if (value.has_value()) return *value;
             if (i + 1 >= args.size())
                 fail(std::string("missing value for --") + std::string(name));
             return args[++i];
         };
         if (arg == "--config" || arg.starts_with("--config=")) {
-            if (arg.size() > 9) value = arg.substr(9);
+            if (arg.starts_with("--config=")) value = arg.substr(9);
             const std::filesystem::path path{std::string(take_value("config"))};
             std::ifstream in(path);
             if (!in) fail("cannot open config file: " + path.string());
@@ -261,7 +282,7 @@ EngineConfig load_config(int argc, const char* const argv[]) {
         }
         if (!arg.starts_with("--")) fail("unexpected argument: '" + std::string(arg) + "'");
         std::string_view name = arg.substr(2);
-        std::string_view value;
+        std::optional<std::string_view> value;
         if (const auto eq = name.find('='); eq != std::string_view::npos) {
             value = name.substr(eq + 1);
             name = name.substr(0, eq);
@@ -270,12 +291,12 @@ EngineConfig load_config(int argc, const char* const argv[]) {
         for (const auto& flag : flags) {
             if (name != flag.token) continue;
             matched = true;
-            if (value.empty()) {
+            if (!value.has_value()) {
                 if (i + 1 >= args.size())
                     fail(std::string("missing value for --") + std::string(name));
                 value = args[++i];
             }
-            if (!apply_kv(cfg, flag.key, value))
+            if (!apply_kv(cfg, flag.key, *value))
                 fail(std::string("internal error: unhandled flag --") + std::string(name));
             if (flag.key == "host_pool_bytes") host_explicit = true;
             break;
@@ -285,11 +306,7 @@ EngineConfig load_config(int argc, const char* const argv[]) {
 
     if (!host_explicit) cfg.host_pool_bytes = shape_default_host_pool(cfg.shape);
 
-    if (const auto errors = validate_config(cfg); !errors.empty()) {
-        std::string msg = "invalid engine config:";
-        for (const auto& e : errors) msg += "\n  - " + e;
-        fail(msg);
-    }
+    throw_if_invalid(cfg);
     return cfg;
 }
 

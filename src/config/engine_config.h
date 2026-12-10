@@ -69,6 +69,8 @@ std::vector<std::string> validate_config(const EngineConfig& cfg);
 // the EngineConfig field names, with enum values as in to_string(), booleans
 // as true/false/1/0, and byte counts optionally suffixed KiB/MiB/GiB/KB/MB/GB.
 void parse_config_stream(EngineConfig& cfg, std::istream& in);
+// Like load_config: derives shape-default host pool and throws
+// std::runtime_error on unknown/malformed values or an invalid config.
 EngineConfig load_config_from_file(const std::filesystem::path& path);
 
 // Loads file (if --config <path> present, applied first) then applies CLI
