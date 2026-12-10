@@ -194,8 +194,17 @@ def log_size(path: Path):
     return path.stat().st_size if path.is_file() else 0
 
 
-def records_for_entry(raw_objects, entry_id, suite, log_path):
-    """Tag and schema-check the raw selection records of one entry."""
+def records_for_entry(raw_objects, entry_id, suite, log_path, prompt_len=None):
+    """Tag and schema-check the raw selection records of one entry.
+
+    `position` (schema v2) comes from the log when the instrumented
+    binary emits it (one record per query token); otherwise it is
+    derived as seq_len-1, which is exact for decode records and for
+    prefill records logged per position. When prompt_len is known
+    (server mode), phase is relabelled from position — prefill iff
+    position < prompt_len — which is exact regardless of how the
+    reference labelled its ubatches.
+    """
     records = []
     for obj in raw_objects:
         if not isinstance(obj, dict):
@@ -208,19 +217,74 @@ def records_for_entry(raw_objects, entry_id, suite, log_path):
                 f"selection log {log_path}: record for entry {rec_entry!r} "
                 f"attributed to entry {entry_id!r}"
             )
+        seq_len = obj.get("seq_len")
+        position = obj.get("position")
+        if position is None and isinstance(seq_len, int):
+            position = seq_len - 1
+        phase = obj.get("phase")
+        if prompt_len is not None and isinstance(position, int):
+            phase = "prefill" if position < prompt_len else "decode"
         rec = {
             "schema_version": trace_lib.FORMAT_VERSION,
             "id": entry_id,
             "suite": suite,
             "step": obj.get("step"),
-            "phase": obj.get("phase"),
-            "seq_len": obj.get("seq_len"),
+            "phase": phase,
+            "seq_len": seq_len,
             "layer": obj.get("layer"),
             "block_ids": obj.get("block_ids"),
             "partial_block": obj.get("partial_block"),
+            "position": position,
         }
         records.append(rec)
     return records
+
+
+def wait_log_stable(log_path, timeout_s=30.0, quiet_s=0.5):
+    """Wait until the selection log stops growing (flush barrier).
+
+    The instrumented binary fflush()es per record, but an HTTP response
+    can still race the last writes; reading immediately could attribute
+    stragglers to the next entry. Poll until no growth for quiet_s.
+    """
+    deadline = time.time() + timeout_s
+    last_size = -1
+    last_change = time.time()
+    while time.time() < deadline:
+        size = log_size(log_path)
+        now = time.time()
+        if size != last_size:
+            last_size = size
+            last_change = now
+        elif now - last_change >= quiet_s:
+            return size
+        time.sleep(0.05)
+    raise CaptureError(
+        f"selection log {log_path} still growing after {timeout_s}s; "
+        "refusing to attribute a moving log tail to an entry"
+    )
+
+
+def append_entry_end_marker(log_path, entry_id):
+    """Append an entry_end marker after the flush barrier, so the next
+    entry's byte window starts after a visible boundary in the log."""
+    with Path(log_path).open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "entry_end", "entry_id": entry_id,
+                            "capture_driver": True}) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def effective_ctx_size(cli_ctx, suites):
+    """Managed-server context: at least the CLI default and at least
+    every selected entry's ctx_size (entries may pin larger contexts,
+    e.g. the 200K workload)."""
+    needed = [cli_ctx]
+    for suite in suites.values():
+        for entry in suite["entries"]:
+            if isinstance(entry.get("ctx_size"), int):
+                needed.append(entry["ctx_size"])
+    return max(needed)
 
 
 # --------------------------------------------------------------------------
@@ -501,7 +565,7 @@ def main(argv=None):
                 server_argv = [
                     str(binary), "-m", str(first_model),
                     "--host", args.host, "--port", str(args.port),
-                    "-c", str(args.ctx_size),
+                    "-c", str(effective_ctx_size(args.ctx_size, suites)),
                     "-np", "1",
                     "-ngl", str(args.ngl),
                     "--kv-offload",
@@ -512,8 +576,16 @@ def main(argv=None):
                 print(f"launching: {' '.join(server_argv)}", file=sys.stderr)
                 out_dir.parent.mkdir(parents=True, exist_ok=True)
                 server_log = (out_dir.parent / (out_dir.name + ".server.log")).open("wb")
+                # The instrumented binary learns where to append from the
+                # environment (see instrumentation/README.md); without
+                # this plumbing a managed capture can never produce records.
+                server_env = {
+                    **os.environ,
+                    "LLAMA_INDEXER_SELECTION_LOG": str(log_path),
+                    "LLAMA_INDEXER_BLOCK_TOKENS": str(geometry["indexer_block_tokens"]),
+                }
                 proc = subprocess.Popen(server_argv, stdout=server_log, stderr=server_log,
-                                        start_new_session=True)
+                                        start_new_session=True, env=server_env)
             server = Server(base_url, args.request_timeout)
             server.wait_healthy()
 
@@ -585,8 +657,11 @@ def main(argv=None):
                 if server_mode:
                     start = log_size(log_path)
                     prompt_ids, generated_ids = run_entry_greedy(server, entry, seed=seed)
+                    wait_log_stable(log_path)
                     raw = read_log_lines(log_path, start_byte=start)
-                    records = records_for_entry(raw, entry["id"], name, log_path)
+                    append_entry_end_marker(log_path, entry["id"])
+                    records = records_for_entry(raw, entry["id"], name, log_path,
+                                                  prompt_len=len(prompt_ids))
                 else:
                     imported = import_entries.get(entry["id"])
                     if imported is None:
@@ -668,8 +743,8 @@ def main(argv=None):
                 "mode": "managed",
                 "base_url": base_url,
                 "server_argv": server_argv,
-                "ctx_size": args.ctx_size,
-                "slot_ctx_size": args.ctx_size,
+                "ctx_size": effective_ctx_size(args.ctx_size, suites),
+                "slot_ctx_size": effective_ctx_size(args.ctx_size, suites),
                 "ngl": args.ngl,
                 "parallel_slots": 1,
                 "kv_offload": True,

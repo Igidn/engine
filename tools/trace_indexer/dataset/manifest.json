@@ -1,0 +1,86 @@
+{
+  "format_version": 2,
+  "created_at": "2026-12-10T14:21:25Z",
+  "capture": {
+    "mode": "import",
+    "sampling": {
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "repeat_penalty": 1.0,
+      "seed": 42
+    },
+    "geometry": {
+      "indexer_block_tokens": 4,
+      "top_blocks": 512,
+      "physical_block_tokens": 64,
+      "qsa_layers": null
+    },
+    "selection_log": {
+      "path": "/Users/lopax10/.local/share/opencode/worktree/7a54dc/task-4-indexer-trace/tools/trace_indexer/dataset.synthetic-tmp/selections.jsonl",
+      "sha256": "bc4a7d027af9d0a5b912a6eda256a4dc0772b9aed79be22925417f93bab6bee6",
+      "size_bytes": 253089
+    }
+  },
+  "reference": {
+    "binary": null,
+    "version_output": null,
+    "git": null
+  },
+  "model": null,
+  "suites": {
+    "agent_conversation": {
+      "file": "agent_conversation.jsonl",
+      "sha256": "b301efb6c2a7bdfded037eda0909d548388c55e0407cea7d7a10b5747671f618",
+      "entries": 1,
+      "records": 432
+    },
+    "code": {
+      "file": "code.jsonl",
+      "sha256": "7dd3e51d777e01ee37ccacb78dd6a39a892ee048ffebf5df56b47909b01516b1",
+      "entries": 1,
+      "records": 432
+    },
+    "reasoning": {
+      "file": "reasoning.jsonl",
+      "sha256": "e13df1b4cf660b6e708de820778548c46a9603208778c13c575efb41987c5215",
+      "entries": 1,
+      "records": 432
+    }
+  },
+  "entries_file": "entries.jsonl",
+  "entries_sha256": "3f5bc465d77092e7687232e051e3faba96eeede8fe467d681be59e396b6928a0",
+  "entries": [
+    {
+      "id": "agent-multiturn-recall",
+      "suite": "agent_conversation",
+      "kind": "chat",
+      "prompt_tokens": 96,
+      "generated_tokens": 48,
+      "steps": 54,
+      "records": 432
+    },
+    {
+      "id": "code-completion-raw",
+      "suite": "code",
+      "kind": "raw",
+      "prompt_tokens": 96,
+      "generated_tokens": 48,
+      "steps": 54,
+      "records": 432
+    },
+    {
+      "id": "reasoning-needle-steps",
+      "suite": "reasoning",
+      "kind": "chat",
+      "prompt_tokens": 96,
+      "generated_tokens": 48,
+      "steps": 54,
+      "records": 432
+    }
+  ],
+  "synthetic": {
+    "generated_by": "tools/trace_indexer/make_synthetic_dataset.py",
+    "note": "Deterministic pseudo-random selections invented to smoke-test the capture->analysis pipeline. NOT a reference capture; do not cite as locality evidence for Task 20."
+  }
+}

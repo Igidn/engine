@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 # Fixed selection geometry of the target model: the indexer scores the
 # context in blocks of 4 tokens and selects the top 512 of them, plus
@@ -62,7 +62,7 @@ def validate_record(rec, where, *, indexer_block_tokens=DEFAULT_INDEXER_BLOCK_TO
             f"got {rec.get('schema_version')!r}"
         )
     for field in ("id", "suite", "step", "phase", "seq_len", "layer",
-                  "block_ids", "partial_block"):
+                  "block_ids", "partial_block", "position"):
         if field not in rec:
             raise TraceError(f"{where}: missing field {field!r}")
     if not isinstance(rec["id"], str) or not rec["id"]:
@@ -75,8 +75,22 @@ def validate_record(rec, where, *, indexer_block_tokens=DEFAULT_INDEXER_BLOCK_TO
     if rec["phase"] not in PHASES:
         raise TraceError(f"{where}: phase must be one of {PHASES}, got {rec['phase']!r}")
     seq_len = _check_int(rec["seq_len"], "seq_len", where)
-    if seq_len < 0:
-        raise TraceError(f"{where}: seq_len must be >= 0, got {seq_len}")
+    if seq_len < 1:
+        raise TraceError(f"{where}: seq_len must be >= 1, got {seq_len}")
+    # position is the absolute index of the query token whose indexer
+    # selection this record is. Schema v2 carries it explicitly because a
+    # prefill forward step processes many query tokens, each with its own
+    # selection; with causal masking the context visible to that query is
+    # exactly position+1 tokens, so position == seq_len-1 is required.
+    position = _check_int(rec["position"], "position", where)
+    if position < 0:
+        raise TraceError(f"{where}: position must be >= 0, got {position}")
+    if position != seq_len - 1:
+        raise TraceError(
+            f"{where}: position {position} != seq_len-1 ({seq_len - 1}); "
+            "a record's selection is for the query token at `position`, "
+            "which causally sees seq_len == position+1 tokens"
+        )
     layer = _check_int(rec["layer"], "layer", where)
     if layer < 0:
         raise TraceError(f"{where}: layer must be >= 0, got {layer}")
@@ -98,26 +112,22 @@ def validate_record(rec, where, *, indexer_block_tokens=DEFAULT_INDEXER_BLOCK_TO
         )
 
     partial = rec["partial_block"]
-    if seq_len == 0:
-        if partial is not None:
-            raise TraceError(f"{where}: seq_len is 0, partial_block must be null")
-    else:
-        _check_int(partial, "partial_block", where)
-        expected_partial = (seq_len - 1) // indexer_block_tokens
-        if partial != expected_partial:
+    _check_int(partial, "partial_block", where)
+    expected_partial = (seq_len - 1) // indexer_block_tokens
+    if partial != expected_partial:
+        raise TraceError(
+            f"{where}: partial_block {partial} != indexer block of the last "
+            f"token ({expected_partial} for seq_len={seq_len})"
+        )
+    if partial in seen:
+        raise TraceError(f"{where}: partial_block {partial} also listed in block_ids")
+    num_blocks = -(-seq_len // indexer_block_tokens)  # ceil
+    for block in block_ids:
+        if block >= num_blocks:
             raise TraceError(
-                f"{where}: partial_block {partial} != indexer block of the last "
-                f"token ({expected_partial} for seq_len={seq_len})"
+                f"{where}: block id {block} out of range for seq_len={seq_len} "
+                f"({num_blocks} indexer blocks exist)"
             )
-        if partial in seen:
-            raise TraceError(f"{where}: partial_block {partial} also listed in block_ids")
-        num_blocks = -(-seq_len // indexer_block_tokens)  # ceil
-        for block in block_ids:
-            if block >= num_blocks:
-                raise TraceError(
-                    f"{where}: block id {block} out of range for seq_len={seq_len} "
-                    f"({num_blocks} indexer blocks exist)"
-                )
     return rec
 
 
@@ -126,24 +136,36 @@ def validate_sequence(records, *, qsa_layers=None,
                       top_blocks=DEFAULT_TOP_BLOCKS):
     """Validate the records of one entry as a whole.
 
-    Cross-record invariants: (step, layer) unique, step indices
-    contiguous from 0, the layer set identical at every step (and equal
-    to ``qsa_layers`` when known), seq_len never decreasing, and
-    consecutive decode steps advancing seq_len by exactly one token.
+    Cross-record invariants: (step, layer, position) and (layer, position)
+    unique, step indices contiguous from 0, the layer set identical at
+    every step (and equal to ``qsa_layers`` when known), per-layer
+    positions gap-free (a decode-only log is a gap-free suffix starting
+    above 0), and phase never returning from decode to prefill as
+    position increases. A prefill step contains one record per query
+    position in its chunk, so seq_len/phase are per-record properties,
+    not per-step ones (schema v2).
     """
     by_step = {}
     seen = set()
+    seen_position = set()
     for rec in records:
         validate_record(rec, f"entry {rec.get('id')!r}",
                         indexer_block_tokens=indexer_block_tokens,
                         top_blocks=top_blocks)
-        key = (rec["step"], rec["layer"])
+        key = (rec["step"], rec["layer"], rec["position"])
         if key in seen:
             raise TraceError(
                 f"entry {rec['id']!r}: duplicate record for step {rec['step']}, "
-                f"layer {rec['layer']}"
+                f"layer {rec['layer']}, position {rec['position']}"
             )
         seen.add(key)
+        pos_key = (rec["layer"], rec["position"])
+        if pos_key in seen_position:
+            raise TraceError(
+                f"entry {rec['id']!r}: duplicate record for layer "
+                f"{rec['layer']} at position {rec['position']}"
+            )
+        seen_position.add(pos_key)
         by_step.setdefault(rec["step"], []).append(rec)
     if not by_step:
         return records
@@ -167,34 +189,28 @@ def validate_sequence(records, *, qsa_layers=None,
             f"sparse-attention layers {sorted(qsa_layers)}"
         )
 
-    prev_seq_len = None
-    prev_phase = None
-    for step in steps:
-        seq_lens = {r["seq_len"] for r in by_step[step]}
-        phases = {r["phase"] for r in by_step[step]}
-        if len(seq_lens) != 1:
+    # Per-layer positions must be gap-free: a dropped record would
+    # silently shrink the overlap denominators.
+    for layer in sorted(layers):
+        positions = sorted(r["position"] for r in records if r["layer"] == layer)
+        if positions != list(range(positions[0], positions[-1] + 1)):
             raise TraceError(
-                f"entry {records[0]['id']!r}: step {step} mixes seq_len values {sorted(seq_lens)}"
+                f"entry {records[0]['id']!r}: layer {layer} positions have gaps "
+                f"(first: {positions[:20]}{'...' if len(positions) > 20 else ''})"
             )
-        if len(phases) != 1:
+
+    # Phase is a function of position: prefill positions come first,
+    # then decode positions; never the reverse.
+    seen_decode = False
+    for rec in sorted(records, key=lambda r: (r["position"], r["layer"])):
+        if rec["phase"] == "decode":
+            seen_decode = True
+        elif seen_decode:
             raise TraceError(
-                f"entry {records[0]['id']!r}: step {step} mixes phases {sorted(phases)}"
+                f"entry {records[0]['id']!r}: prefill record at position "
+                f"{rec['position']} after decode records; phase must be "
+                "monotone in position"
             )
-        seq_len = seq_lens.pop()
-        phase = phases.pop()
-        if prev_seq_len is not None:
-            if seq_len < prev_seq_len:
-                raise TraceError(
-                    f"entry {records[0]['id']!r}: seq_len decreases at step {step} "
-                    f"({prev_seq_len} -> {seq_len})"
-                )
-            if prev_phase == "decode" and phase == "decode" and seq_len != prev_seq_len + 1:
-                raise TraceError(
-                    f"entry {records[0]['id']!r}: decode step {step} advances seq_len "
-                    f"by {seq_len - prev_seq_len}, expected exactly 1"
-                )
-        prev_seq_len = seq_len
-        prev_phase = phase
     return records
 
 
@@ -222,8 +238,9 @@ def load_records(paths, *, qsa_layers=None,
                     rec = json.loads(line)
                 except json.JSONDecodeError as e:
                     raise TraceError(f"{where}: invalid JSON: {e}") from e
-                if isinstance(rec, dict) and "layer" not in rec and "block_ids" not in rec:
-                    continue  # entry metadata record (entries.jsonl), not a selection
+                if isinstance(rec, dict) and "prompt_token_ids" in rec and "block_ids" not in rec:
+                    continue  # entry metadata record (entries.jsonl), not a selection;
+                    # anything else must validate as a selection record below
                 validate_record(
                     rec, where,
                     indexer_block_tokens=indexer_block_tokens,
@@ -241,7 +258,15 @@ def load_records(paths, *, qsa_layers=None,
 
 
 def index_by_step_layer(records):
-    return {(r["step"], r["layer"]): r for r in records}
+    """Keyed by (step, layer, position): a prefill step holds one record
+    per query position in its chunk, so (step, layer) alone is not unique."""
+    return {(r["step"], r["layer"], r["position"]): r for r in records}
+
+
+def index_by_layer_position(records):
+    """Keyed by (layer, position) — the sequence the overlap analyzer
+    compares step-to-step (consecutive query positions)."""
+    return {(r["layer"], r["position"]): r for r in records}
 
 
 def attended_set(rec, *, include_partial=True):

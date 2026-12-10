@@ -102,18 +102,34 @@ def sets_for(rec, geometry):
 
 
 def collect_pairs(grouped, geometry, lags):
-    """All (entry, layer, lag, phase_pair) comparisons, as metric dicts."""
+    """All (entry, layer, lag, phase_pair) comparisons, as metric dicts.
+
+    Pairs are consecutive *query positions* (schema v2): a prefill chunk
+    contains many positions, each with its own selection, and previous-
+    step prediction compares position p's selection with position p+lag.
+    Pairs whose attended set is empty on either side are excluded (and
+    counted in the returned skipped total) — an empty "after" set would
+    otherwise report recall_next == 1.0 by definition and inflate the
+    aggregates.
+    """
     pairs = []
+    skipped_empty = 0
     for entry_id, records in grouped.items():
-        by_step_layer = trace_lib.index_by_step_layer(records)
-        steps = sorted({r["step"] for r in records})
+        by_layer_position = trace_lib.index_by_layer_position(records)
+        positions = sorted({r["position"] for r in records})
         layers = sorted({r["layer"] for r in records})
         suite = records[0]["suite"]
         for layer in layers:
-            seq = [by_step_layer[(s, layer)] for s in steps]
+            seq = [by_layer_position[(layer, p)] for p in positions
+                   if (layer, p) in by_layer_position]
             sets = [sets_for(rec, geometry) for rec in seq]
             for lag in lags:
                 for i in range(len(seq) - lag):
+                    if seq[i + lag]["position"] - seq[i]["position"] != lag:
+                        continue
+                    if not sets[i]["attended"] or not sets[i + lag]["attended"]:
+                        skipped_empty += 1
+                        continue
                     phase_pair = f"{seq[i]['phase']}->{seq[i + lag]['phase']}"
                     entry = {
                         "id": entry_id,
@@ -123,6 +139,8 @@ def collect_pairs(grouped, geometry, lags):
                         "phase_pair": phase_pair,
                         "step_before": seq[i]["step"],
                         "step_after": seq[i + lag]["step"],
+                        "position_before": seq[i]["position"],
+                        "position_after": seq[i + lag]["position"],
                         "seq_len_after": seq[i + lag]["seq_len"],
                     }
                     for granularity, before_after in (
@@ -132,7 +150,7 @@ def collect_pairs(grouped, geometry, lags):
                     ):
                         entry[granularity] = pair_metrics(*before_after)
                     pairs.append(entry)
-    return pairs
+    return pairs, skipped_empty
 
 
 METRIC_FIELDS = ("recall_next", "jaccard", "delta_new", "delta_dropped",
@@ -218,7 +236,7 @@ def analyze(paths, lags):
     )
     if not grouped:
         raise trace_lib.TraceError("no selection records found in the given trace files")
-    pairs = collect_pairs(grouped, geometry, lags)
+    pairs, skipped_empty = collect_pairs(grouped, geometry, lags)
 
     decode_lag1 = [p for p in pairs if p["lag"] == 1 and p["phase_pair"] == "decode->decode"]
     report = {
@@ -231,6 +249,8 @@ def analyze(paths, lags):
             "layers": sorted({r["layer"] for recs in grouped.values() for r in recs}),
             "geometry": geometry,
             "qsa_layers": qsa_layers,
+            "pairs": len(pairs),
+            "skipped_empty_pairs": skipped_empty,
         },
         "parameters": {"lags": lags},
         "overall": aggregate(pairs),

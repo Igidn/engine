@@ -24,7 +24,7 @@ import trace_lib  # noqa: E402
 def make_record(entry_id, suite, step, phase, seq_len, layer, block_ids):
     partial = (seq_len - 1) // 4 if seq_len > 0 else None
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "id": entry_id,
         "suite": suite,
         "step": step,
@@ -33,6 +33,7 @@ def make_record(entry_id, suite, step, phase, seq_len, layer, block_ids):
         "layer": layer,
         "block_ids": list(block_ids),
         "partial_block": partial,
+        "position": seq_len - 1,
     }
 
 
@@ -174,6 +175,48 @@ class ValidationTest(unittest.TestCase):
         with self.assertRaises(trace_lib.TraceError):
             self._load(records)
 
+    def test_position_required(self):
+        records = sample_trace()
+        del records[0]["position"]
+        with self.assertRaises(trace_lib.TraceError):
+            self._load(records)
+
+    def test_position_must_match_seq_len(self):
+        records = sample_trace()
+        records[0]["position"] = records[0]["seq_len"] - 2
+        with self.assertRaises(trace_lib.TraceError):
+            self._load(records)
+
+    def test_seq_len_zero_rejected(self):
+        rec = make_record("e1", "s1", 0, "prefill", 0, 3, [0])
+        with self.assertRaises(trace_lib.TraceError):
+            trace_lib.validate_record(rec, "t")
+
+    def test_malformed_record_not_silently_skipped(self):
+        with TemporaryDirectory() as td:
+            path = Path(td) / "s.jsonl"
+            path.write_text('{"bogus": 1}\n')
+            with self.assertRaises(trace_lib.TraceError):
+                trace_lib.load_records([path])
+
+    def test_position_gap_rejected(self):
+        records = sample_trace()
+        # drop layer 3's position-15 record from step 0 -> gap for layer 3
+        records = [r for r in records if not (r["layer"] == 3 and r["position"] == 15)]
+        records.append(make_record("e1", "s1", 2, "decode", 18, 3, [0, 1]))
+        with self.assertRaises(trace_lib.TraceError):
+            self._load(records)
+
+    def test_prefill_chunk_multiple_positions_validates(self):
+        # one prefill step, two query positions (positions 7 and 8)
+        records = [
+            make_record("e1", "s1", 0, "prefill", 8, 3, [0]),
+            make_record("e1", "s1", 0, "prefill", 9, 3, [0, 1]),
+            make_record("e1", "s1", 1, "decode", 10, 3, [0, 1]),
+        ]
+        grouped = self._load(records)
+        self.assertEqual(len(grouped["e1"]), 3)
+
     def test_top_blocks_cap_rejected(self):
         records = sample_trace()
         records[0]["block_ids"] = list(range(20))
@@ -225,7 +268,7 @@ class ImportCaptureTest(unittest.TestCase):
             rc, out, log = self._capture(td, import_log_objects())
             self.assertEqual(rc, 0)
             manifest = json.loads((out / "manifest.json").read_text())
-            self.assertEqual(manifest["format_version"], 1)
+            self.assertEqual(manifest["format_version"], trace_lib.FORMAT_VERSION)
             self.assertEqual(manifest["capture"]["mode"], "import")
             self.assertEqual(manifest["capture"]["selection_log"]["sha256"],
                              ct.sha256_file(log))
@@ -267,7 +310,15 @@ class ImportCaptureTest(unittest.TestCase):
             self.assertNotEqual(rc, 0)
 
 
+class ManagedServerTest(unittest.TestCase):
+    def test_effective_ctx_size_honors_entry_ctx(self):
+        suites = {"s": {"entries": [{"ctx_size": 262144}, {}, {"ctx_size": 8192}]}}
+        self.assertEqual(ct.effective_ctx_size(131072, suites), 262144)
+        self.assertEqual(ct.effective_ctx_size(300000, suites), 300000)
+
+
 SELECTION_LOG = None  # path set by ServerCaptureTest
+DELAY_SELECTIONS_S = 0.0
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -301,11 +352,16 @@ class StubHandler(BaseHTTPRequestHandler):
             self._json({"prompt": "TEMPLATE[" + prompt + "]"})
         elif self.path == "/completion":
             if SELECTION_LOG is not None:
-                with Path(SELECTION_LOG).open("a", encoding="utf-8") as f:
-                    for rec in sample_trace():
-                        f.write(json.dumps(
-                            {k: rec[k] for k in ("step", "phase", "seq_len", "layer",
-                                                  "block_ids", "partial_block")}) + "\n")
+                def emit():
+                    with Path(SELECTION_LOG).open("a", encoding="utf-8") as f:
+                        for rec in sample_trace():
+                            f.write(json.dumps(
+                                {k: rec[k] for k in ("step", "phase", "seq_len", "layer",
+                                                      "block_ids", "partial_block")}) + "\n")
+                if DELAY_SELECTIONS_S > 0:
+                    threading.Timer(DELAY_SELECTIONS_S, emit).start()
+                else:
+                    emit()
             self._json({"content": "abc", "tokens": [201, 202],
                         "stop_type": "eos", "tokens_evaluated": len(body["prompt"]),
                         "tokens_predicted": 2})
@@ -325,8 +381,9 @@ class ServerCaptureTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
 
-    def _run(self, td, *, emit_selections=True):
-        global SELECTION_LOG
+    def _run(self, td, *, emit_selections=True, delay_s=0.0):
+        global SELECTION_LOG, DELAY_SELECTIONS_S
+        DELAY_SELECTIONS_S = delay_s
         root = Path(td)
         prompts = root / "prompts"
         prompts.mkdir(parents=True)
@@ -342,6 +399,7 @@ class ServerCaptureTest(unittest.TestCase):
             ]), root / "dataset"
         finally:
             SELECTION_LOG = None
+            DELAY_SELECTIONS_S = 0.0
 
     def test_server_capture_tags_appended_records(self):
         with TemporaryDirectory() as td:
@@ -352,6 +410,18 @@ class ServerCaptureTest(unittest.TestCase):
             records = [json.loads(l) for l in (out / "s_raw.jsonl").read_text().splitlines()]
             self.assertEqual(len(records), 4)
             self.assertTrue(all(r["id"] == "e1" for r in records))
+
+    def test_server_capture_waits_for_delayed_flush(self):
+        # Selections appended 0.2s AFTER the HTTP response must still be
+        # attributed to this entry (wait_log_stable flush barrier), not
+        # lost or leaked into the next entry.
+        with TemporaryDirectory() as td:
+            rc, out = self._run(td, delay_s=0.2)
+            self.assertEqual(rc, 0)
+            records = [json.loads(l) for l in (out / "s_raw.jsonl").read_text().splitlines()]
+            self.assertEqual(len(records), 4)
+            # position derived from seq_len in the raw log (stub emits none)
+            self.assertTrue(all(r["position"] == r["seq_len"] - 1 for r in records))
 
     def test_server_capture_without_selections_fails(self):
         with TemporaryDirectory() as td:
