@@ -1,0 +1,3 @@
+# Scratch captures (e.g. local smoke runs in FORMAT.md) stay out of git;
+# the pinned dataset under dataset/ is committed intentionally.
+__pycache__/

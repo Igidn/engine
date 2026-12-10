@@ -1,0 +1,164 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c4032da..0d9066b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -22,6 +22,124 @@
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
++#include <cstdio>
++#include <cstdlib>
++#include <unordered_set>
++
++
++// ---------------------------------------------------------------------------
++// Indexer-selection trace logging (Task 4 instrumentation, env-gated).
++//
++// When LLAMA_INDEXER_SELECTION_LOG is set, tensors named "top_k" produced
++// by lightning-indexer graph paths (ggml_top_k over ggml_lightning_indexer
++// scores) are intercepted at evaluation time: each column holds the
++// selected KV cell indices for one query token. Cells are converted to
++// indexer blocks of LLAMA_INDEXER_BLOCK_TOKENS tokens (default 4; set 1
++// when the model's top_k already indexes blocks) and appended as one
++// JSON object per (step, layer, position), flushed per record, so an
++// external capture driver can attribute byte windows to requests.
++// Disabled (zero overhead beyond an env lookup cached at first use) when
++// the variable is unset. Inert if the context already has a cb_eval.
++// ---------------------------------------------------------------------------
++namespace {
++
++struct indexer_trace_pending {
++    int il = -1;
++    int64_t step = 0;
++    std::vector<int32_t> positions; // per query token in the ubatch
++    bool many_tokens = false;       // ubatch heuristic for phase; the
++                                    // capture driver relabels by prompt len
++};
++
++FILE * indexer_trace_file() {
++    static FILE * f = []() -> FILE * {
++        const char * path = std::getenv("LLAMA_INDEXER_SELECTION_LOG");
++        if (path == nullptr || path[0] == '\0') {
++            return nullptr;
++        }
++        FILE * out = std::fopen(path, "a");
++        if (out == nullptr) {
++            std::fprintf(stderr, "indexer-trace: cannot open %s\n", path);
++        }
++        return out;
++    }();
++    return f;
++}
++
++int64_t indexer_trace_block_tokens() {
++    static int64_t n = []() -> int64_t {
++        const char * v = std::getenv("LLAMA_INDEXER_BLOCK_TOKENS");
++        const int64_t parsed = v != nullptr ? std::atoll(v) : 4;
++        return parsed > 0 ? parsed : 4;
++    }();
++    return n;
++}
++
++std::unordered_map<ggml_tensor *, indexer_trace_pending> & indexer_trace_pending_map() {
++    static std::unordered_map<ggml_tensor *, indexer_trace_pending> m;
++    return m;
++}
++
++int64_t & indexer_trace_step() {
++    static int64_t step = 0;
++    return step;
++}
++
++bool indexer_trace_eval_cb(ggml_tensor * t, bool ask, void * /*user_data*/) {
++    if (ask) {
++        return true; // evaluate everything as usual; interest decided below
++    }
++    FILE * f = indexer_trace_file();
++    if (f == nullptr) {
++        return true;
++    }
++    auto & pending = indexer_trace_pending_map();
++    auto it = pending.find(t);
++    if (it == pending.end()) {
++        return true;
++    }
++    const indexer_trace_pending info = it->second;
++    pending.erase(it);
++
++    const int64_t n_top_k   = t->ne[0];
++    const int64_t n_tokens  = t->ne[1];
++    if (n_top_k <= 0 || n_tokens <= 0 || (int64_t) info.positions.size() != n_tokens) {
++        return true;
++    }
++    std::vector<int32_t> cells((size_t) (n_top_k * n_tokens));
++    ggml_backend_tensor_get(t, cells.data(), 0, cells.size() * sizeof(int32_t));
++
++    const int64_t block_tokens = indexer_trace_block_tokens();
++    for (int64_t j = 0; j < n_tokens; ++j) {
++        const int64_t pos = info.positions[(size_t) j];
++        const int64_t partial = pos / block_tokens;
++        std::vector<int64_t> blocks;
++        std::unordered_set<int64_t> seen;
++        for (int64_t i = 0; i < n_top_k; ++i) {
++            const int64_t cell = cells[(size_t) (j * n_top_k + i)];
++            if (cell < 0 || cell > pos) {
++                continue;
++            }
++            const int64_t block = cell / block_tokens;
++            if (block == partial || !seen.insert(block).second) {
++                continue;
++            }
++            blocks.push_back(block);
++        }
++        std::fprintf(f,
++            "{\"step\": %" PRId64 ", \"phase\": \"%s\", \"seq_len\": %" PRId64
++            ", \"position\": %" PRId64 ", \"layer\": %d, \"block_ids\": [",
++            info.step, info.many_tokens ? "prefill" : "decode", pos + 1, pos, info.il);
++        for (size_t i = 0; i < blocks.size(); ++i) {
++            std::fprintf(f, "%s%" PRId64, i == 0 ? "" : ", ", blocks[i]);
++        }
++        std::fprintf(f, "], \"partial_block\": %" PRId64 "}\n", partial);
++    }
++    std::fflush(f);
++    return true;
++}
++
++} // namespace
+ 
+ //
+ // llama_context
+@@ -3194,6 +3312,14 @@ ggml_status llama_context::graph_compute(
+ 
+     copy_experts.reset();
+ 
++    // indexer-trace: intercept top_k tensors during this forward pass.
++    // Only when the env gate is on and no user cb_eval is installed
++    // (chaining user callbacks is out of scope for this instrumentation).
++    if (indexer_trace_file() != nullptr && cparams.cb_eval == nullptr) {
++        ggml_backend_sched_set_eval_callback(sched.get(), indexer_trace_eval_cb, nullptr);
++    }
++    indexer_trace_step()++;
++
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+@@ -3304,6 +3430,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+ 
+ llm_graph_cb llama_context::graph_get_cb() const {
+     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
++        // indexer-trace: snapshot query positions for top_k tensors so the
++        // eval callback can label each selected column with its position.
++        if (indexer_trace_file() != nullptr && strcmp(name, "top_k") == 0 && ubatch.n_pos == 1) {
++            indexer_trace_pending info;
++            info.il = il;
++            info.step = indexer_trace_step();
++            info.many_tokens = ubatch.n_tokens > 1;
++            info.positions.reserve(ubatch.n_tokens);
++            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++                info.positions.push_back((int32_t) ubatch.pos[i]);
++            }
++            indexer_trace_pending_map()[cur] = std::move(info);
++        }
+         if (il >= 0) {
+             ggml_format_name(cur, "%s-%d", name, il);
+         } else {
