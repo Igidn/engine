@@ -1,9 +1,5 @@
 #pragma once
 
-// Task 2 (WORK_SPLIT): KV block addressing shared by every dependent task.
-// This is the lowest-level contract header: it defines the id aliases and
-// the block-table types that sequence.h and contracts.h build on. Tier
-// placement below the block manager (Task 17) is invisible above it.
 
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +9,6 @@
 
 namespace engine {
 
-// ---- Id aliases ------------------------------------------------------------
 
 using SeqId = std::uint64_t;
 using BlockId = std::uint64_t;        // physical block id in a tiered pool
@@ -31,7 +26,7 @@ inline constexpr LogicalBlockId kInvalidLogicalBlock = UINT32_MAX;
 inline constexpr IndexerBlockId kInvalidIndexerBlock = UINT32_MAX;
 inline constexpr TokenId kInvalidTokenId = -1;
 
-// ---- Fixed block geometry (DESIGN section 2, WORK_SPLIT shared contracts) --
+// ---- Fixed block geometry (DESIGN, WORK_SPLIT shared contracts) --
 
 // The QSA indexer scores context in blocks of 4 tokens and each query
 // attends to the top-512 indexer blocks plus the current partial block.
@@ -73,12 +68,10 @@ constexpr IndexerBlockId first_indexer_block_in_physical(
                                      kIndexerBlocksPerPhysicalBlock);
 }
 
-// ---- Block tables ----------------------------------------------------------
-
-// Where a physical block currently lives. Distinct from Task 1's
+// Where a physical block currently lives. Distinct from 
 // engine_config KvTier (ram|nvme|file backend selection): a block's tier
 // additionally distinguishes GPU-resident blocks, which is a placement
-// fact, not a backend choice. BlockManager (Task 17) owns transitions.
+// fact, not a backend choice. BlockManager owns transitions.
 enum class BlockTier : std::uint8_t { None, Gpu, Host, Nvme, File };
 
 constexpr std::string_view to_string(BlockTier tier) {

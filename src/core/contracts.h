@@ -1,21 +1,5 @@
 #pragma once
 
-// Task 2 (WORK_SPLIT, Batch 1): the single contract header every other
-// engine task codes against. Depends on nothing (not even Task 1's config):
-// dependents (6, 10-13, 15, 17-19) must compile against these types with
-// stub implementations before their real ones exist. Any signature change
-// here is a contract change affecting all dependents -- land it here and
-// notify them.
-//
-// Invariants pinned here (WORK_SPLIT "Shared interface contracts"):
-//  - Indexer selection: block = 4 tokens, top-512 + current partial block;
-//    physical allocation block = 64 tokens. Selection sets are
-//    IndexerSelection values end-to-end (Task 12 -> 18 -> 20).
-//  - Block tables are the only KV addressing the executor/scheduler see;
-//    tier placement is invisible above Task 17.
-//  - Sequence state machine is Waiting -> Running -> Swapped; the
-//    scheduler owns transitions, the API only observes.
-
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -29,14 +13,12 @@
 
 namespace engine {
 
-// ---- Indexer selection -----------------------------------------------------
-
 struct IndexerSelection {
   LayerId layer = kInvalidLayerId;
   // Top-k indexer blocks (4 tokens each) selected for this layer/step, in
   // descending indexer-score order, deduplicated, and EXCLUDING
   // partial_block (the partial block is attended to in addition, never
-  // also listed here -- DESIGN section 2). Empty when nothing is scorable
+  // also listed here ). Empty when nothing is scorable
   // yet (e.g. seq_len == 0); partial_block still applies.
   std::vector<IndexerBlockId> block_ids;
   // Indexer block containing the most recent token (the in-progress block
@@ -60,11 +42,9 @@ struct IndexerSelection {
   }
 };
 
-// ---- GDN state layout ------------------------------------------------------
-
-// Per-layer fixed GDN state dims. Values are filled by Task 9's
-// compute_layout(ModelDesc); Task 11's kernels consume this layout plus a
-// per-sequence state pointer from Task 9's pool. Element counts/dims are
+// Per-layer fixed GDN state dims. Values are filled
+// compute_layout(ModelDesc); kernels consume this layout plus a
+// per-sequence state pointer from pool. Element counts/dims are
 // pinned HERE (not re-read from ModelDesc by Task 11), so the layout alone
 // plus the state pointer is sufficient to launch recurrent/conv kernels:
 // recurrent state is num_heads matrices of head_dim_k x head_dim_v, conv
@@ -105,8 +85,8 @@ struct GdnStateLayout {
 
   bool empty() const { return layers.empty(); }
 
-  // Sum of padded per-layer state: the per-sequence GDN allocation (Task 9's
-  // state_bytes_per_seq and Task 1's MemoryBudget charge derive from this).
+  // Sum of padded per-layer state: the per-sequence GDN allocation (
+  // state_bytes_per_seq and  MemoryBudget charge derive from this).
   // offset_of() uses the same padded accumulation, so pool offsets match.
   std::uint64_t state_bytes_per_seq() const {
     std::uint64_t total = 0;
@@ -134,18 +114,16 @@ struct GdnStateLayout {
   }
 };
 
-// ---- KV accessors ----------------------------------------------------------
-
 // How the executor reaches a sequence's KV. Two implementations exist by
 // design: ContiguousKvAccessor (Task 13, defined with the executor) for
 // the single-sequence GPU-resident prototype, and PagedKvAccessor
-// (Task 18, src/kv/paged_kv_accessor.*) for the tiered/block-table path.
+// (src/kv/paged_kv_accessor.*) for the tiered/block-table path.
 // Only the base is pinned here; concrete accessors are derived from
 // KvAccessor in their owning tasks and selected by Task 23's wiring.
 // IExecutor (below) takes KvAccessor&, so ONE executor implementation
 // runs unchanged over either accessor -- that is the Task 18/19/23
 // contract. Allocation on first touch is the accessor's business (the
-// paged accessor delegates to BlockManager, Task 17, via its own
+// paged accessor delegates to BlockManager, via its own
 // non-const methods); the const base accessors here never allocate.
 class KvAccessor {
  public:
@@ -180,7 +158,6 @@ class KvAccessor {
 class ContiguousKvAccessor;
 class PagedKvAccessor;
 
-// ---- Engine step input/output ----------------------------------------------
 
 struct SeqStepOutput {
   SeqId seq_id = kInvalidSeqId;
@@ -190,7 +167,7 @@ struct SeqStepOutput {
 };
 
 // One step's work for the executor, produced by Scheduler::step()
-// (Task 19) and consumed by IExecutor (Tasks 13/18).
+// and consumed by IExecutor.
 struct EngineStepInput {
   struct Item {
     // Non-owning; scheduler-owned, valid until on_step_done().
@@ -224,9 +201,7 @@ struct EngineStepOutput {
   }
 };
 
-// ---- Step hooks ------------------------------------------------------------
-
-// Callbacks fired from inside the forward pass. The prefetcher (Task 20)
+// Callbacks fired from inside the forward pass. The prefetcher
 // registers on_indexer_selection to submit fetches for the current layer
 // the moment its indexer runs (same-step early submit, strategy 2), while
 // the previous-step selections (strategy 1) arrive via Scheduler::step().
@@ -234,7 +209,7 @@ struct EngineStepOutput {
 // carries the SeqId it belongs to and sequences are attributed
 // unambiguously in multi-stream steps.
 //
-// Firing conditions (pinned for Task 20): fired on the host driver thread,
+// Firing condition: fired on the host driver thread,
 // after the selection has been materialised on the host (the executor may
 // sync/copy the device indexer output first), in ascending layer order
 // within a sequence. Callbacks must be quick and non-blocking (submit
@@ -250,16 +225,15 @@ struct StepHooks {
   }
 };
 
-// ---- Executor interface ----------------------------------------------------
 
 // Non-templated, taking the KvAccessor base: one executor implementation
-// (Task 13) runs unchanged over ContiguousKvAccessor (prototype) and
-// PagedKvAccessor (Task 18, production), and the scheduler (Task 19) and
-// engine wiring (Task 23) hold a plain IExecutor* / KvAccessor* -- the
-// accessor choice is purely a Task 23 wiring decision, invisible above.
+// runs unchanged over ContiguousKvAccessor (prototype) and
+// PagedKvAccessor (production), and the scheduler and
+// engine wiring hold a plain IExecutor* / KvAccessor* -- the
+// accessor choice is purely a wiring decision, invisible above.
 //
 // Mutation contract: prefill_chunk/decode_step may grow seq.block_table
-// (via the accessor / Task 17 in the paged path) and advance
+// (via the accessor / in the paged path) and advance
 // seq.num_tokens by the number of tokens consumed; the GDN state behind
 // seq.gdn_handle is updated in place. Preconditions (asserted by the
 // default step() dispatch): prefill tokens non-empty, decode items carry

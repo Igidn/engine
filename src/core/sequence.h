@@ -1,7 +1,7 @@
 #pragma once
 
-// Task 2 (WORK_SPLIT): the sequence object the scheduler (Task 19) owns and
-// the API server (Task 22) observes. State transitions are owned by the
+// the sequence object the scheduler owns and
+// the API server observes. State transitions are owned by the
 // scheduler; this header only pins the shape.
 
 #include <chrono>
@@ -14,7 +14,7 @@
 namespace engine {
 
 // Handle to a sequence's fixed-size GDN recurrent+conv state, allocated by
-// the GDN state pool (Task 9). Inline sentinel avoids coupling Sequence to
+// the GDN state pool. Inline sentinel avoids coupling Sequence to
 // the pool's implementation; Task 9 fills/validates handles.
 struct GdnStateHandle {
   std::uint64_t value = kInvalidSeqId;  // pool-local index, not a SeqId
@@ -45,12 +45,12 @@ struct Sequence {
   SeqState state = SeqState::Waiting;
   // One table per QSA layer that has materialised KV for this sequence, in
   // ascending layer order (BlockTable::layer says which). Owned here so a
-  // preemption snapshot (Task 19) is just the tables plus the GDN handle;
-  // BlockManager (Task 17) is the only writer of entries.
+  // preemption snapshot is just the tables plus the GDN handle;
+  // BlockManager is the only writer of entries.
   std::vector<BlockTable> block_table;
   GdnStateHandle gdn_handle{};
 
-  // Scheduler-maintained wall clock for the idle watchdog (Tasks 5/23) and
+  // Scheduler-maintained wall clock for the idle watchdog and
   // the API's /health endpoint. Default {} means "never active yet".
   std::chrono::steady_clock::time_point last_activity{};
 
