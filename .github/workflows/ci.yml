@@ -1,0 +1,106 @@
+# CI — CUDA 12.8 container, sm75 (Turing/T4), compile-only on GitHub-hosted runners.
+#
+# Design refs: .docs/DESIGN.md (CUDA 12.8 measured baseline, sm75 target),
+# .docs/WORK_SPLIT.md Task 1 (C++20 + CUDA, -arch=sm_75, CTest).
+#
+# GitHub-hosted runners have no GPU, so this job compiles every CUDA TU for
+# sm_75 and runs CPU tests only. Tests that need a device must be labelled
+# `gpu` in CMake (set_tests_properties(<t> PROPERTIES LABELS gpu)) so they are
+# excluded here (`--label-exclude gpu`) instead of failing/being silently
+# skipped; run those on a self-hosted GPU runner or on Colab/T4.
+#
+# TODO: the "Check build system" guard below exists only because CMakeLists.txt
+# (Task 1, branch task-1-build-config) is not on main yet. Remove the guard
+# once Task 1 merges so a missing CMakeLists.txt fails CI loudly.
+
+name: CI
+
+on:
+  push:
+    branches: [main, "task-*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel superseded runs on topic/task branches; never cancel main.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Build + test (CUDA 12.8, sm75, compile-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: nvidia/cuda:12.8.0-devel-ubuntu24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # The devel image has no git/cmake/ninja, and actions/checkout needs
+      # git — so toolchain install must precede checkout.
+      - name: Install build toolchain
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build git ca-certificates
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Check build system is present
+        id: buildsys
+        run: |
+          if [ -f CMakeLists.txt ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Build skipped::CMakeLists.txt not on this ref yet (Task 1 unmerged) — skipping configure/build/test."
+            {
+              echo "## Build skipped"
+              echo ""
+              echo "\`CMakeLists.txt\` is not present on this ref yet (Task 1, \`task-1-build-config\`, unmerged)."
+              echo "CI will configure, build, and test automatically once it lands on \`main\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Verify CUDA 12.8 toolkit
+        if: steps.buildsys.outputs.present == 'true'
+        run: |
+          nvcc --version
+          nvcc --version | grep -q 'release 12\.8' \
+            || { echo "::error::Expected CUDA 12.8 toolkit in container, nvcc reports otherwise"; exit 1; }
+
+      - name: Configure (CMake + Ninja, sm_75)
+        if: steps.buildsys.outputs.present == 'true'
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENGINE_REQUIRE_CUDA=ON \
+            -DBUILD_TESTING=ON
+          grep -E '^CMAKE_CUDA_ARCHITECTURES' build/CMakeCache.txt
+          grep -Eq '^CMAKE_CUDA_ARCHITECTURES[^=]*=75' build/CMakeCache.txt \
+            || { echo "::error::Expected sm_75 (CMAKE_CUDA_ARCHITECTURES=75) from cmake/sm75.cmake"; exit 1; }
+
+      - name: Build
+        if: steps.buildsys.outputs.present == 'true'
+        run: cmake --build build --parallel
+
+      - name: Test (CPU tests only; gpu-labelled tests excluded)
+        if: steps.buildsys.outputs.present == 'true'
+        run: |
+          echo "::notice::GitHub-hosted runners have no GPU — device tests (CTest label 'gpu') are excluded, CUDA code is compile-verified only."
+          ctest --test-dir build -C Release --output-on-failure \
+            --label-exclude gpu --parallel
+
+      - name: Upload test logs on failure
+        if: failure() && steps.buildsys.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-logs
+          path: build/Testing/
+          if-no-files-found: ignore
+          retention-days: 14
