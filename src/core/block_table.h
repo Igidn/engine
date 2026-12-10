@@ -58,16 +58,32 @@ constexpr std::uint64_t logical_block_count(std::uint64_t num_tokens) {
   return (num_tokens + kPhysicalBlockTokens - 1) / kPhysicalBlockTokens;
 }
 
+// Indexer block -> physical block containing it (16 indexer blocks each).
+// Tasks 12/18/20 all translate selections through this.
+constexpr LogicalBlockId physical_block_for_indexer_block(
+    IndexerBlockId indexer_block) {
+  return static_cast<LogicalBlockId>(indexer_block /
+                                     kIndexerBlocksPerPhysicalBlock);
+}
+
+// First indexer block of a physical (logical) block.
+constexpr IndexerBlockId first_indexer_block_in_physical(
+    LogicalBlockId logical_block) {
+  return static_cast<IndexerBlockId>(logical_block *
+                                     kIndexerBlocksPerPhysicalBlock);
+}
+
 // ---- Block tables ----------------------------------------------------------
 
 // Where a physical block currently lives. Distinct from Task 1's
 // engine_config KvTier (ram|nvme|file backend selection): a block's tier
 // additionally distinguishes GPU-resident blocks, which is a placement
 // fact, not a backend choice. BlockManager (Task 17) owns transitions.
-enum class BlockTier : std::uint8_t { Gpu, Host, Nvme, File };
+enum class BlockTier : std::uint8_t { None, Gpu, Host, Nvme, File };
 
 constexpr std::string_view to_string(BlockTier tier) {
   switch (tier) {
+    case BlockTier::None: return "none";
     case BlockTier::Gpu: return "gpu";
     case BlockTier::Host: return "host";
     case BlockTier::Nvme: return "nvme";
@@ -79,7 +95,7 @@ constexpr std::string_view to_string(BlockTier tier) {
 struct BlockTableEntry {
   LogicalBlockId logical_block = kInvalidLogicalBlock;
   PhysicalSlot physical_slot = kInvalidPhysicalSlot;
-  BlockTier tier = BlockTier::Gpu;
+  BlockTier tier = BlockTier::None;  // None until allocated by Task 17
   std::uint32_t refcount = 0;
   bool dirty = false;  // GPU copy newer than the host/NVMe/file copy
 

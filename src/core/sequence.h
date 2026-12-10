@@ -54,7 +54,11 @@ struct Sequence {
   // the API's /health endpoint. Default {} means "never active yet".
   std::chrono::steady_clock::time_point last_activity{};
 
-  std::uint32_t num_tokens = 0;  // logical tokens materialised so far
+  // Logical tokens consumed (materialised) so far. IExecutor advances this
+  // by the tokens it processes; the scheduler (Task 19) derives chunked-
+  // prefill progress from it and keeps prompt length / sampling params in
+  // its own per-request record.
+  std::uint32_t num_tokens = 0;
 
   const BlockTable* table_for_layer(LayerId layer) const {
     for (const BlockTable& table : block_table) {
