@@ -1,0 +1,5 @@
+{"id": "raw-capital", "kind": "raw", "n_predict": 32, "prompt": "The capital of France is"}
+{"id": "raw-arith-fewshot", "kind": "raw", "n_predict": 48, "prompt": "Q: What is 3 + 4?\nA: 7\nQ: What is 12 + 29?\nA: 41\nQ: What is 17 + 25?\nA:"}
+{"id": "raw-code-fib", "kind": "raw", "n_predict": 128, "prompt": "def fibonacci(n):\n    \"\"\"Return the nth Fibonacci number.\"\"\"\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return"}
+{"id": "raw-counting", "kind": "raw", "n_predict": 64, "prompt": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,"}
+{"id": "raw-json", "kind": "raw", "n_predict": 64, "prompt": "Translate the following English word to French and respond with a JSON object with keys \"english\" and \"french\".\nEnglish: apple"}
