@@ -50,6 +50,10 @@ struct EngineConfig {
     std::uint64_t max_logical_ctx = 204800;  // 200K design target per stream
     std::uint32_t chunked_prefill_tokens = 1024;  // scheduler token budget
     bool mtp_enabled = false;                     // opt-in initially
+    // MTP concurrency policy: the draft-verify path is only a win at low
+    // stream counts and while drafts keep being accepted.
+    std::uint32_t mtp_max_running_seqs = 1;
+    float mtp_min_acceptance = 0.3f;
     std::uint32_t api_port = 8080;
 };
 
@@ -69,7 +73,8 @@ EngineConfig load_config_from_file(const std::filesystem::path& path);
 // Loads file (if --config <path> present, applied first) then applies CLI
 // overrides: --model --ngram --kv-tier --kv-dtype --gpu-pool-tokens
 // --host-pool-bytes --max-logical-ctx --chunked-prefill-tokens --mtp / --no-mtp
-// --api-port (all "--key value" or "--key=value"). Throws std::runtime_error
+// --mtp-max-running-seqs --mtp-min-acceptance --api-port (all "--key value" or
+// "--key=value"). Throws std::runtime_error
 // on unknown flags, malformed values, or a config that validate_config
 // rejects.
 EngineConfig load_config(int argc, const char* const argv[]);

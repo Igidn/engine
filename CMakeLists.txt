@@ -154,9 +154,11 @@ add_library(engine_executor STATIC
     src/executor/executor.cpp
     src/executor/layers.cpp
     src/executor/forward.cpp
-    src/executor/mtp_verify.cpp)
+    src/executor/mtp_verify.cpp
+    src/executor/mtp_policy.cpp)
 add_library(engine::executor ALIAS engine_executor)
 target_include_directories(engine_executor PUBLIC src)
+target_link_libraries(engine_executor PUBLIC engine_config)
 target_compile_options(engine_executor PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
@@ -256,6 +258,10 @@ if(BUILD_TESTING)
     add_executable(mtp_head_test tests/executor/test_mtp_head.cpp)
     target_link_libraries(mtp_head_test PRIVATE engine_executor)
     add_test(NAME mtp_head_test COMMAND mtp_head_test)
+
+    add_executable(mtp_policy_test tests/executor/test_mtp_policy.cpp)
+    target_link_libraries(mtp_policy_test PRIVATE engine_executor)
+    add_test(NAME mtp_policy_test COMMAND mtp_policy_test)
 
     add_executable(scheduler_test tests/scheduler/test_scheduler.cpp)
     target_link_libraries(scheduler_test PRIVATE engine_scheduler)

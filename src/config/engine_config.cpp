@@ -1,6 +1,8 @@
 #include "config/engine_config.h"
 
+#include <cerrno>
 #include <charconv>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <optional>
@@ -25,6 +27,17 @@ std::uint64_t parse_u64(std::string_view text, std::string_view what) {
         fail(std::string("invalid unsigned integer for ") + std::string(what) + ": '" +
              std::string(text) + "'");
     }
+    return value;
+}
+
+float parse_f32(std::string_view text, std::string_view what) {
+    if (text.empty()) fail(std::string("empty value for ") + std::string(what));
+    const std::string buffer(text);
+    char* end = nullptr;
+    errno = 0;
+    const float value = std::strtof(buffer.c_str(), &end);
+    if (end != buffer.c_str() + buffer.size() || errno == ERANGE)
+        fail(std::string("invalid number for ") + std::string(what) + ": '" + buffer + "'");
     return value;
 }
 
@@ -102,6 +115,8 @@ bool apply_kv(EngineConfig& cfg, std::string_view key, std::string_view value) {
     else if (key == "chunked_prefill_tokens")
         cfg.chunked_prefill_tokens = parse_u32(value, key);
     else if (key == "mtp_enabled") cfg.mtp_enabled = parse_bool(value, key);
+    else if (key == "mtp_max_running_seqs") cfg.mtp_max_running_seqs = parse_u32(value, key);
+    else if (key == "mtp_min_acceptance") cfg.mtp_min_acceptance = parse_f32(value, key);
     else if (key == "api_port") cfg.api_port = parse_u32(value, key);
     else return false;
     return true;
@@ -161,6 +176,10 @@ std::vector<std::string> validate_config(const EngineConfig& cfg) {
     if (cfg.chunked_prefill_tokens < 512 || cfg.chunked_prefill_tokens > 2048)
         errors.push_back("chunked_prefill_tokens must be in 512..2048");
     if (cfg.gpu_pool_tokens == 0) errors.push_back("gpu_pool_tokens must be > 0");
+    if (cfg.mtp_max_running_seqs == 0)
+        errors.push_back("mtp_max_running_seqs must be > 0");
+    if (!(cfg.mtp_min_acceptance >= 0.0f && cfg.mtp_min_acceptance <= 1.0f))
+        errors.push_back("mtp_min_acceptance must be in 0..1");
 
     if (cfg.host_pool_bytes > kPinnedPoolMaxBytes) {
         errors.push_back("host_pool_bytes exceeds the pinned-pool cap of " +
@@ -206,6 +225,8 @@ EngineConfig load_config(int argc, const char* const argv[]) {
         {"host-pool-bytes", "host_pool_bytes"},
         {"max-logical-ctx", "max_logical_ctx"},
         {"chunked-prefill-tokens", "chunked_prefill_tokens"},
+        {"mtp-max-running-seqs", "mtp_max_running_seqs"},
+        {"mtp-min-acceptance", "mtp_min_acceptance"},
         {"api-port", "api_port"},
     };
 
