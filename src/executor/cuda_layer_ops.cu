@@ -762,6 +762,8 @@ void CudaLayerOps::embed(TokenId token, float* out) {
 
 void CudaLayerOps::seed_residual(std::span<const TokenId> tokens) {
   ensure_residual(static_cast<std::uint32_t>(tokens.size()));
+  if (!tokens.empty())
+    dump("embed", x_ + (tokens.size() - 1) * plan_.hidden_dim, plan_.hidden_dim);
   for (std::size_t t = 0; t < tokens.size(); ++t) {
     embed(tokens[t], mixed_);
     broadcast_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads,
@@ -924,6 +926,8 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
     hc_mix(layer.attn_hc, residual, mixed_, inject_);
     if (t + 1 == ctx.tokens.size()) {
       dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
+      dump("hc_gate-" + std::to_string(ctx.layer), hc_gate_, plan_.hc_dim);
+      dump("hc_inject-" + std::to_string(ctx.layer), inject_, plan_.hc);
       dump("hc_mixed-" + std::to_string(ctx.layer), mixed_, plan_.hidden_dim);
     }
 
@@ -989,6 +993,8 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     hc_mix(layer.attn_hc, residual, mixed_, inject_);
     if (t + 1 == ctx.tokens.size()) {
       dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
+      dump("hc_gate-" + std::to_string(ctx.layer), hc_gate_, plan_.hc_dim);
+      dump("hc_inject-" + std::to_string(ctx.layer), inject_, plan_.hc);
       dump("hc_mixed-" + std::to_string(ctx.layer), mixed_, plan_.hidden_dim);
     }
 
@@ -1101,6 +1107,8 @@ void CudaLayerOps::moe(LayerContext& ctx) {
     hc_mix(layer.ffn_hc, residual, mixed_, inject_);
     if (t + 1 == ctx.tokens.size()) {
       dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
+      dump("hc_gate-" + std::to_string(ctx.layer), hc_gate_, plan_.hc_dim);
+      dump("hc_inject-" + std::to_string(ctx.layer), inject_, plan_.hc);
       dump("hc_mixed-" + std::to_string(ctx.layer), mixed_, plan_.hidden_dim);
     }
     run_moe(layer.moe, mixed_);

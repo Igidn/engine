@@ -67,8 +67,15 @@ def main(argv: list[str] | None = None) -> int:
             continue
         for index, (a, b) in enumerate(zip(left, right)):
             if len(a) != len(b):
-                print(f"{name:28s} #{index} size {len(a)} vs {len(b)}")
-                continue
+                # The reference stores whole batches ([dim, n_tokens]); keep
+                # the last token's slice, which is what the engine dumps.
+                if len(a) > len(b) and len(a) % len(b) == 0:
+                    a = a[len(a) - len(b):]
+                elif len(b) > len(a) and len(b) % len(a) == 0:
+                    b = b[len(b) - len(a):]
+                else:
+                    print(f"{name:28s} #{index} size {len(a)} vs {len(b)}")
+                    continue
             diff = max_abs_diff(a, b)
             marker = "" if diff <= args.threshold else "  <-- diverged"
             print(f"{name:28s} #{index} n={len(a):6d} cos={cosine(a, b):+.6f} maxdiff={diff:.6g}{marker}")
