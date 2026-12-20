@@ -116,6 +116,16 @@ target_compile_options(engine_tokenizer PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 
+# Next-step KV prefetcher.
+add_library(engine_prefetcher STATIC
+    src/prefetcher/prefetcher.cpp)
+add_library(engine::prefetcher ALIAS engine_prefetcher)
+target_include_directories(engine_prefetcher PUBLIC src)
+target_link_libraries(engine_prefetcher PUBLIC engine_kv)
+target_compile_options(engine_prefetcher PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 # Continuous-batching scheduler.
 add_library(engine_scheduler STATIC
     src/scheduler/scheduler.cpp)
@@ -236,4 +246,8 @@ if(BUILD_TESTING)
     add_executable(scheduler_test tests/scheduler/test_scheduler.cpp)
     target_link_libraries(scheduler_test PRIVATE engine_scheduler)
     add_test(NAME scheduler_test COMMAND scheduler_test)
+
+    add_executable(prefetcher_test tests/prefetcher/test_prefetcher.cpp)
+    target_link_libraries(prefetcher_test PRIVATE engine_prefetcher)
+    add_test(NAME prefetcher_test COMMAND prefetcher_test)
 endif()
