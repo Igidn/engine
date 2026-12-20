@@ -14,10 +14,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # httplib::httplib INTERFACE target below; Task 22 links it and must not
 # re-litigate this choice without amending Task 1.
 #
-# CUDA is enabled opportunistically: on the target (Colab T4, Linux+CUDA
-# toolkit) the build is C++20+CUDA -arch=sm_75 for every .cu target added
-# by later tasks. On hosts without a toolkit (e.g. macOS dev machines) the
-# CPU-only config library and its tests still build; pass
+# CUDA is enabled opportunistically: on the target (dedicated V100 server,
+# Linux+CUDA toolkit) the build is C++20+CUDA for every .cu target added by
+# later tasks — arch is sm70 (V100); cmake/sm75.cmake is retargeted in the
+# V100 code follow-up. On hosts without a toolkit (e.g. macOS dev machines)
+# the CPU-only config library and its tests still build; pass
 # -DENGINE_REQUIRE_CUDA=ON to make a missing toolkit a hard error
 # (recommended for production/CI GPU builds).
 
@@ -42,7 +43,7 @@ if(ENGINE_ENABLE_CUDA)
         message(FATAL_ERROR "engine: ENGINE_REQUIRE_CUDA=ON but no CUDA toolkit found")
     else()
         message(STATUS "engine: no CUDA toolkit found; building CPU-only config library "
-                       "(pass -DENGINE_REQUIRE_CUDA=ON on the T4 target)")
+                       "(pass -DENGINE_REQUIRE_CUDA=ON on the V100 server)")
     endif()
 endif()
 

@@ -1,13 +1,19 @@
-# CI — CUDA 12.8 container, sm75 (Turing/T4), compile-only on GitHub-hosted runners.
+# CI — CUDA 12.8 container, compile-only on GitHub-hosted runners.
 #
-# Design refs: .docs/DESIGN.md (CUDA 12.8 measured baseline, sm75 target),
-# .docs/WORK_SPLIT.md Task 1 (C++20 + CUDA, -arch=sm_75, CTest).
+# Design refs: .docs/DESIGN.md (CUDA 12.8 measured baseline on T4; target is
+# now a dedicated always-on V100 server, sm70), .docs/WORK_SPLIT.md Task 1
+# (C++20 + CUDA, CTest).
 #
-# GitHub-hosted runners have no GPU, so this job compiles every CUDA TU for
-# sm_75 and runs CPU tests only. Tests that need a device must be labelled
-# `gpu` in CMake (set_tests_properties(<t> PROPERTIES LABELS gpu)) so they are
+# GitHub-hosted runners have no GPU, so this job compiles every CUDA TU and
+# runs CPU tests only. Tests that need a device must be labelled `gpu` in
+# CMake (set_tests_properties(<t> PROPERTIES LABELS gpu)) so they are
 # excluded here (`--label-exclude gpu`) instead of failing/being silently
-# skipped; run those on a self-hosted GPU runner or on Colab/T4.
+# skipped; run those on a self-hosted runner — the dedicated V100 server
+# (`gpu-v100-lab`) can host one.
+#
+# TODO (V100 migration, code follow-up): retarget sm_75 -> sm_70 — update
+# cmake/sm75.cmake (-> cmake/sm70.cmake), the arch assertion below, and the
+# job name. CUDA 12.8 supports sm70; the toolkit stays at 12.8.
 #
 # TODO: the "Check build system" guard below exists only because CMakeLists.txt
 # (Task 1, branch task-1-build-config) is not on main yet. Remove the guard

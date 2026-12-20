@@ -53,13 +53,14 @@ cmake --build /tmp/llama-build -j --target llama-server
 
 The patch was compile-checked against `758aae5` (CPU build of
 `llama-server` succeeds). It has **not** yet been run against a
-model with an indexer path — there is no such model (and no T4) in
-the development environment where it was written. First real run is
-on the Colab T4 with the target GGUF; if the target model's build
-names its top-k tensor differently, rename that `cb(...)` call to
-`"top_k"` or adjust the name check in `graph_get_cb`.
+model with an indexer path — there is no such model in the
+development environment where it was written. First real run is
+on the dedicated V100 server (`gpu-v100-lab`) with the target GGUF;
+if the target model's build names its top-k tensor differently,
+rename that `cb(...)` call to `"top_k"` or adjust the name check in
+`graph_get_cb`.
 
-## Run (managed capture, on the T4)
+## Run (managed capture, on the V100 server)
 
 ```sh
 export LLAMA_SERVER=/tmp/llama-build/bin/llama-server
@@ -81,8 +82,11 @@ Notes:
   4-token blocks rather than tokens/cells).
 - The server context is sized to the largest selected entry
   (`agent-200k-long-session` pins 262144), which requires the
-  reference to actually hold ~200K context on the T4 (DESIGN §3.2
-  measured ceiling ≈225K GPU-resident) — use
+  reference to actually hold ~200K context on the V100 (the DESIGN
+  §3.2 ≈225K ceiling is a T4 historical anchor; V100 re-baseline
+  pending — the server's llama-server already holds 262,144 total
+  context, so launch the capture server with `-np 1` so a single
+  slot holds the full 262144). Use
   `--only agent-200k-long-session` for a first smoke capture and
   the remaining suites for the full dataset.
 - Copy the resulting `overlap.json`/`overlap.md` numbers into the

@@ -164,11 +164,18 @@ The capture is only meaningful if the reference run is reproducible:
 DESIGN baselines were measured with llama.cpp **b13122**. The reference
 clone (`/tmp/llama.cpp`) may be at a different commit. **Record the exact
 binary/commit in the dataset** — that is what `manifest.json` is for —
-and capture against a deliberate pin:
+and capture against a deliberate pin.
+
+The committed dataset was captured on a Colab **T4** (2026-12-10,
+b13122); the target hardware is now a dedicated **V100** server (sm70).
+Greedy token streams are expected to hold across architectures, but a
+V100 re-capture is deferred until the V100 baseline exists — until then,
+treat the dataset's recorded timings as T4-historical. Future captures
+run on the V100 server against the pin:
 
 ```sh
-# Colab T4, b13122 (or whichever release is pinned for the capture):
-#   build llama.cpp, then:
+# Dedicated V100 server (gpu-v100-lab), b13122 (or whichever release is
+# pinned for the capture): build llama.cpp, then:
 tools/golden/capture_golden.sh \
   --server-bin /path/to/llama-server \
   --model /path/to/model-dir \

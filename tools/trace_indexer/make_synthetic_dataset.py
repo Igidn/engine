@@ -6,7 +6,8 @@ end to end without a reference binary, model, or GPU. The selections
 are deterministic pseudo-random sticky sets invented here; they are
 NOT measurements and must never be cited as indexer-locality evidence
 for Task 20. The real dataset comes from an instrumented llama.cpp
-run on the T4 (see instrumentation/README.md) and replaces this one.
+run on the V100 server (see instrumentation/README.md) and replaces
+this one.
 
 Usage:
     python3 tools/trace_indexer/make_synthetic_dataset.py [--force]
@@ -138,7 +139,7 @@ def main(argv=None) -> int:
         "sticky-set selections. It proves the capture/validation/analysis\n"
         "pipeline runs end to end; the overlap numbers in `overlap.json` /\n"
         "`overlap.md` describe the synthetic generator, not any model.\n\n"
-        "Replace with a real instrumented capture on the T4 per\n"
+        "Replace with a real instrumented capture on the V100 server per\n"
         "`instrumentation/README.md` before using Task 4 output to freeze\n"
         "the Task 20 prefetcher design.\n",
         encoding="utf-8",

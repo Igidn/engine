@@ -5,6 +5,6 @@ sticky-set selections. It proves the capture/validation/analysis
 pipeline runs end to end; the overlap numbers in `overlap.json` /
 `overlap.md` describe the synthetic generator, not any model.
 
-Replace with a real instrumented capture on the T4 per
+Replace with a real instrumented capture on the V100 server per
 `instrumentation/README.md` before using Task 4 output to freeze
 the Task 20 prefetcher design.
