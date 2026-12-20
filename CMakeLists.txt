@@ -77,6 +77,13 @@ if(CUDAToolkit_FOUND)
     target_sources(engine_kv PRIVATE src/kernels/staged_fetch.cu)
     target_compile_definitions(engine_kv PUBLIC ENGINE_HAS_CUDA=1)
     target_link_libraries(engine_kv PUBLIC CUDA::cudart)
+
+    add_library(engine_kernels STATIC
+        src/kernels/quant_gemv.cu
+        src/kernels/quant_gemm_moe.cu)
+    add_library(engine::kernels ALIAS engine_kernels)
+    target_include_directories(engine_kernels PUBLIC src)
+    target_link_libraries(engine_kernels PUBLIC CUDA::cudart engine_gguf)
 endif()
 
 # GGUF parsing and model inventory.
@@ -154,4 +161,8 @@ if(BUILD_TESTING)
         add_test(NAME staged_fetch_test COMMAND staged_fetch_test)
         set_tests_properties(staged_fetch_test PROPERTIES LABELS gpu)
     endif()
+
+    add_executable(quant_types_test tests/kernels/test_quant_types.cpp)
+    target_link_libraries(quant_types_test PRIVATE engine_gguf)
+    add_test(NAME quant_types_test COMMAND quant_types_test)
 endif()
