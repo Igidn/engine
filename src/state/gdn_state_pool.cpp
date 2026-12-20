@@ -115,7 +115,12 @@ GdnStateHandle GdnStatePool::alloc(SeqId seq) {
   slot.seq = seq;
   slot.used = true;
   ++in_use_;
-  std::memset(slot_bytes(index), 0, static_cast<std::size_t>(stride_));
+  if (copy_ops_.from_host != nullptr) {
+    const std::vector<std::uint8_t> zeros(static_cast<std::size_t>(stride_), 0);
+    copy_from_host(slot_bytes(index), zeros.data(), zeros.size());
+  } else {
+    std::memset(slot_bytes(index), 0, static_cast<std::size_t>(stride_));
+  }
   return GdnStateHandle{(static_cast<std::uint64_t>(index) << 32) | slot.generation};
 }
 

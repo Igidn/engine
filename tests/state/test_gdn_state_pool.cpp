@@ -157,8 +157,9 @@ void test_copy_ops() {
     CHECK(handle.valid());
     const auto snapshot = pool.snapshot_to_host(handle);
     CHECK(counters.to_host == 1);
+    const int copies_before_restore = counters.from_host;
     CHECK(pool.restore(handle, snapshot));
-    CHECK(counters.from_host == 1);
+    CHECK(counters.from_host == copies_before_restore + 1);
 }
 
 void test_invalid_construction() {
