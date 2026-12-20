@@ -115,6 +115,24 @@ ModelDesc read_model_desc(const GgufReader& reader) {
     if (*value == 0 || *value > 1024) fail("implausible block_count");
     desc.n_layers = static_cast<std::uint32_t>(*value);
   }
+  if (const auto value = meta_u64(reader, prefix, "nextn_predict_layers")) {
+    desc.mtp_layers = std::min(static_cast<std::uint32_t>(*value), desc.n_layers);
+    desc.n_layers -= desc.mtp_layers;
+  }
+  if (const auto value = meta_u64(reader, prefix, "ssm.time_step_rank"))
+    desc.ssm_value_heads = static_cast<std::uint32_t>(*value);
+  if (const auto value = meta_u64(reader, prefix, "ssm.group_count"))
+    desc.ssm_key_heads = static_cast<std::uint32_t>(*value);
+  if (const auto value = meta_u64(reader, prefix, "ssm.state_size"))
+    desc.ssm_state_size = static_cast<std::uint32_t>(*value);
+  if (const auto value = meta_u64(reader, prefix, "ssm.conv_kernel"))
+    desc.ssm_conv_kernel = static_cast<std::uint32_t>(*value);
+  if (const auto value = meta_u64(reader, prefix, "ssm.inner_size"))
+    desc.ssm_inner_size = static_cast<std::uint32_t>(*value);
+  if (const auto value = meta_u64(reader, prefix, "hyper_connection.count"))
+    desc.hc_count = static_cast<std::uint32_t>(*value);
+  if (const auto value = meta_u64(reader, prefix, "hyper_connection.low_rank"))
+    desc.hc_low_rank = static_cast<std::uint32_t>(*value);
   if (const auto value = meta_u64(reader, prefix, "attention.head_count"))
     desc.q_heads = static_cast<std::uint32_t>(*value);
   if (const auto value = meta_u64(reader, prefix, "attention.head_count_kv"))

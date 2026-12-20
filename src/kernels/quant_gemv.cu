@@ -71,6 +71,15 @@ void launch_matvec(GgufType type, const std::uint8_t* weights, const float* x,
     case GgufType::Q5_1: launch_gemv<BlockQ5_1>(weights, x, y, rows, cols, cuda_stream); return;
     case GgufType::Q8_0: launch_gemv<BlockQ8_0>(weights, x, y, rows, cols, cuda_stream); return;
     case GgufType::IQ4_NL: launch_gemv<BlockIQ4Nl>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::Q4_K: launch_gemv<BlockQ4K>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::Q5_K: launch_gemv<BlockQ5K>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::Q6_K: launch_gemv<BlockQ6K>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::IQ2_XXS: launch_gemv<BlockIQ2Xxs>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::IQ2_XS: launch_gemv<BlockIQ2Xs>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::IQ2_S: launch_gemv<BlockIQ2S>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::IQ3_S: launch_gemv<BlockIQ3S>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::IQ4_XS: launch_gemv<BlockIQ4Xs>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::BF16: launch_gemv<BlockBF16>(weights, x, y, rows, cols, cuda_stream); return;
     default:
       throw std::invalid_argument("launch_matvec: unsupported type " +
                                   std::string(to_string(type)));

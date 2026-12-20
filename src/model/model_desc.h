@@ -22,7 +22,10 @@ struct IndexerDesc {
 // Qwen4-35B-A3B build; the GGUF loader overrides them from file metadata and
 // tensor names when present.
 struct ModelDesc {
+  // Trunk layers only; the nextn/MTP blocks at the end of the file are
+  // counted in mtp_layers.
   std::uint32_t n_layers = 40;
+  std::uint32_t mtp_layers = 0;
   std::vector<LayerId> qsa_layers;
   std::vector<LayerId> gdn_layers;
   std::uint32_t q_heads = 16;
@@ -36,6 +39,17 @@ struct ModelDesc {
 
   std::uint32_t hidden_dim = 0;
   std::uint32_t vocab_size = 0;
+
+  // Recurrent (GDN) geometry, 0 when the model has no recurrent layers.
+  std::uint32_t ssm_value_heads = 0;  // time-step rank
+  std::uint32_t ssm_key_heads = 0;    // group count
+  std::uint32_t ssm_state_size = 0;
+  std::uint32_t ssm_conv_kernel = 0;
+  std::uint32_t ssm_inner_size = 0;
+
+  // Hyper-connection width.
+  std::uint32_t hc_count = 0;
+  std::uint32_t hc_low_rank = 0;
 
   bool is_qsa(LayerId layer) const {
     return std::find(qsa_layers.begin(), qsa_layers.end(), layer) != qsa_layers.end();

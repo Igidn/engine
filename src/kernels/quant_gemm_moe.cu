@@ -97,6 +97,21 @@ void launch_grouped_moe(const MoeWeights& weights, const float* x,
     case GgufType::IQ4_NL:
       launch_moe<BlockIQ4Nl>(weights, x, token_expert_ids, token_expert_scales, n_tokens, top_k, y, cuda_stream);
       return;
+    case GgufType::Q4_K:
+      launch_moe<BlockQ4K>(weights, x, token_expert_ids, token_expert_scales, n_tokens, top_k, y, cuda_stream);
+      return;
+    case GgufType::Q5_K:
+      launch_moe<BlockQ5K>(weights, x, token_expert_ids, token_expert_scales, n_tokens, top_k, y, cuda_stream);
+      return;
+    case GgufType::Q6_K:
+      launch_moe<BlockQ6K>(weights, x, token_expert_ids, token_expert_scales, n_tokens, top_k, y, cuda_stream);
+      return;
+    case GgufType::IQ2_XS:
+      launch_moe<BlockIQ2Xs>(weights, x, token_expert_ids, token_expert_scales, n_tokens, top_k, y, cuda_stream);
+      return;
+    case GgufType::IQ4_XS:
+      launch_moe<BlockIQ4Xs>(weights, x, token_expert_ids, token_expert_scales, n_tokens, top_k, y, cuda_stream);
+      return;
     default:
       throw std::invalid_argument("launch_grouped_moe: unsupported type " +
                                   std::string(to_string(weights.type)));

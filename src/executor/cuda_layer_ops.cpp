@@ -155,11 +155,9 @@ CudaModelPlan build_cuda_model_plan(const LoadedModel& model) {
   if (const auto epsilon = meta_float("attention.layer_norm_rms_epsilon"))
     plan.rms_epsilon = static_cast<float>(*epsilon);
 
-  const std::uint32_t nextn =
-      static_cast<std::uint32_t>(meta("nextn_predict_layers").value_or(0));
-  plan.has_mtp = nextn > 0;
-  plan.trunk_layers = desc.n_layers > nextn ? desc.n_layers - nextn : desc.n_layers;
-  if (plan.has_mtp) plan.mtp_layer = plan.trunk_layers;
+  plan.has_mtp = desc.mtp_layers > 0;
+  plan.trunk_layers = desc.n_layers;
+  if (plan.has_mtp) plan.mtp_layer = desc.n_layers;
 
   if (plan.ple_heads > 0) {
     plan.ple_table = require(model, "per_layer_token_embd.weight");

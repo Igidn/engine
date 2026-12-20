@@ -18,11 +18,15 @@ constexpr std::uint64_t kFp32Bytes = sizeof(float);
 
 GdnModelDims derive_gdn_dims(const ModelDesc& desc) {
   GdnModelDims dims;
-  dims.num_heads = desc.kv_heads != 0 ? desc.kv_heads : 1;
-  dims.head_dim_k = desc.head_dim;
-  dims.head_dim_v = desc.head_dim;
-  dims.conv_channels = desc.hidden_dim != 0 ? desc.hidden_dim : desc.head_dim * dims.num_heads;
-  dims.conv_kernel_taps = 4;
+  const std::uint32_t value_heads = desc.ssm_value_heads != 0 ? desc.ssm_value_heads
+                                                              : (desc.kv_heads != 0 ? desc.kv_heads : 1);
+  const std::uint32_t key_heads = desc.ssm_key_heads != 0 ? desc.ssm_key_heads : 1;
+  const std::uint32_t state = desc.ssm_state_size != 0 ? desc.ssm_state_size : desc.head_dim;
+  dims.num_heads = value_heads;
+  dims.head_dim_k = state;
+  dims.head_dim_v = state;
+  dims.conv_channels = 2 * key_heads * state + value_heads * state;
+  dims.conv_kernel_taps = desc.ssm_conv_kernel != 0 ? desc.ssm_conv_kernel : 4;
   dims.alignment_bytes = 256;
   return dims;
 }
