@@ -763,7 +763,7 @@ void CudaLayerOps::embed(TokenId token, float* out) {
 void CudaLayerOps::seed_residual(std::span<const TokenId> tokens) {
   ensure_residual(static_cast<std::uint32_t>(tokens.size()));
   if (!tokens.empty())
-    dump("embed", x_ + (tokens.size() - 1) * plan_.hidden_dim, plan_.hidden_dim);
+    dump("embed", residual_ + (tokens.size() - 1) * plan_.hc_dim, plan_.hidden_dim);
   for (std::size_t t = 0; t < tokens.size(); ++t) {
     embed(tokens[t], mixed_);
     broadcast_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads,
