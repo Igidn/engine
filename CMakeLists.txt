@@ -79,6 +79,16 @@ if(CUDAToolkit_FOUND)
     target_link_libraries(engine_kv PUBLIC CUDA::cudart)
 endif()
 
+# GGUF parsing and model inventory.
+add_library(engine_gguf STATIC
+    src/gguf/gguf_reader.cpp
+    src/gguf/gguf_loader.cpp)
+add_library(engine::gguf ALIAS engine_gguf)
+target_include_directories(engine_gguf PUBLIC src)
+target_compile_options(engine_gguf PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine_config_test tests/config/test_engine_config.cpp)
@@ -88,6 +98,10 @@ if(BUILD_TESTING)
     add_executable(ram_backend_test tests/kv/test_ram_backend.cpp)
     target_link_libraries(ram_backend_test PRIVATE engine_kv)
     add_test(NAME ram_backend_test COMMAND ram_backend_test)
+
+    add_executable(gguf_loader_test tests/gguf/test_gguf_loader.cpp)
+    target_link_libraries(gguf_loader_test PRIVATE engine_gguf)
+    add_test(NAME gguf_loader_test COMMAND gguf_loader_test)
 
     if(CUDAToolkit_FOUND)
         add_executable(staged_fetch_test tests/kv/test_staged_fetch.cu)
