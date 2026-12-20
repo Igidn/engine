@@ -109,6 +109,15 @@ target_compile_options(engine_ngram PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 
+# GDN recurrent/conv state layout and per-sequence pool.
+add_library(engine_state STATIC
+    src/state/gdn_state_pool.cpp)
+add_library(engine::state ALIAS engine_state)
+target_include_directories(engine_state PUBLIC src)
+target_compile_options(engine_state PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine_config_test tests/config/test_engine_config.cpp)
@@ -130,6 +139,10 @@ if(BUILD_TESTING)
     add_executable(ngram_service_test tests/ngram/test_ngram_service.cpp)
     target_link_libraries(ngram_service_test PRIVATE engine_ngram)
     add_test(NAME ngram_service_test COMMAND ngram_service_test)
+
+    add_executable(gdn_state_pool_test tests/state/test_gdn_state_pool.cpp)
+    target_link_libraries(gdn_state_pool_test PRIVATE engine_state)
+    add_test(NAME gdn_state_pool_test COMMAND gdn_state_pool_test)
 
     add_executable(block_table_invariant_fuzz tests/fuzz/block_table_invariant_fuzz.cpp)
     target_include_directories(block_table_invariant_fuzz PRIVATE src)
