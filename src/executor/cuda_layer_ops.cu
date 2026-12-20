@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -421,13 +422,14 @@ IndexerSelection dense_selection(LayerId layer, std::uint32_t seq_len) {
 
 class CudaLayerOps final : public LayerOps {
  public:
-  CudaLayerOps(CudaModelPlan plan, GdnStatePool& state_pool, BlockManager& blocks,
-               PagedKvLayout layout)
+  CudaLayerOps(CudaModelPlan plan, std::span<const TensorView> tensors,
+               GdnStatePool& state_pool, BlockManager& blocks, PagedKvLayout layout)
       : plan_(std::move(plan)),
         state_pool_(state_pool),
         blocks_(blocks),
         layout_(layout) {
     CUDA_CHECK(cudaStreamCreate(&stream_));
+    upload_weights(tensors);
     allocate_scratch();
   }
 
@@ -436,6 +438,7 @@ class CudaLayerOps final : public LayerOps {
     if (scratch_ != nullptr) cudaFree(scratch_);
     if (residual_ != nullptr) cudaFree(residual_);
     if (scores_ != nullptr) cudaFree(scores_);
+    for (std::uint8_t* allocation : weight_allocations_) cudaFree(allocation);
   }
 
   CudaLayerOps(const CudaLayerOps&) = delete;
@@ -447,8 +450,10 @@ class CudaLayerOps final : public LayerOps {
   void lm_head(Sequence& seq, TokenId last_token, std::vector<float>& logits) override;
 
  private:
+  void upload_weights(std::span<const TensorView> tensors);
   void allocate_scratch();
   void ensure_residual(std::uint32_t tokens);
+  const std::uint8_t* device_weight(const TensorView* tensor) const;
 
   void hc_mix(const HyperConnectionPlan& hc, float* residual, float* mixed,
               float* inject);
@@ -512,7 +517,33 @@ class CudaLayerOps final : public LayerOps {
 
   std::vector<std::uint32_t> host_ids_;
   std::vector<float> host_scales_;
+  std::map<const TensorView*, std::uint8_t*> device_weights_;
+  std::vector<std::uint8_t*> weight_allocations_;
 };
+
+const std::uint8_t* CudaLayerOps::device_weight(const TensorView* tensor) const {
+  const auto it = device_weights_.find(tensor);
+  if (it == device_weights_.end())
+    throw std::runtime_error("cuda backend: weight not resident on the device: " +
+                             tensor->name);
+  return it->second;
+}
+
+void CudaLayerOps::upload_weights(std::span<const TensorView> tensors) {
+  for (const TensorView& tensor : tensors) {
+    if (plan_.ple_table.tensor != nullptr && &tensor == plan_.ple_table.tensor)
+      continue;  // the n-gram table stays in host memory and is gathered sparsely
+    const std::uint64_t bytes = quantized_row_bytes(tensor.quant_type, tensor.shape[0]) *
+                                (tensor.shape.size() > 1 ? tensor.shape[1] : 1) *
+                                (tensor.shape.size() > 2 ? tensor.shape[2] : 1);
+    std::uint8_t* device = nullptr;
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&device), bytes));
+    CUDA_CHECK(cudaMemcpyAsync(device, tensor.data, bytes, cudaMemcpyHostToDevice, stream_));
+    device_weights_.emplace(&tensor, device);
+    weight_allocations_.push_back(device);
+  }
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+}
 
 void CudaLayerOps::allocate_scratch() {
   const std::uint32_t hidden = plan_.hidden_dim;
@@ -618,7 +649,7 @@ void CudaLayerOps::ensure_residual(std::uint32_t tokens) {
 void CudaLayerOps::hc_mix(const HyperConnectionPlan& hc, float* residual,
                           float* mixed, float* inject) {
   grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
-      xn_, residual, reinterpret_cast<const float*>(hc.norm.tensor->data),
+      xn_, residual, reinterpret_cast<const float*>(device_weight(hc.norm.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc),
       plan_.rms_epsilon);
   matvec(hc.down_inject, xn_, lo_inject_);
@@ -641,7 +672,8 @@ void CudaLayerOps::hc_combine(float* residual, const float* block_out,
 }
 
 void CudaLayerOps::matvec(const WeightBinding& weight, const float* x, float* y) {
-  launch_matvec(*weight.tensor, x, y, stream_);
+  launch_matvec(weight.tensor->quant_type, device_weight(weight.tensor), x, y,
+                weight.rows, weight.cols, stream_);
 }
 
 void CudaLayerOps::embed(TokenId token, float* out) {
@@ -650,7 +682,7 @@ void CudaLayerOps::embed(TokenId token, float* out) {
   const std::uint64_t row_bytes =
       quantized_row_bytes(plan_.token_embd.tensor->quant_type, plan_.token_embd.cols);
   const std::uint8_t* row =
-      plan_.token_embd.tensor->data + static_cast<std::uint64_t>(token) * row_bytes;
+      device_weight(plan_.token_embd.tensor) + static_cast<std::uint64_t>(token) * row_bytes;
   launch_dequantize_row(plan_.token_embd.tensor->quant_type, row, out,
                         static_cast<int>(plan_.hidden_dim), stream_);
 }
@@ -723,14 +755,14 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
     // beta/alpha come from the fused projection of the same input.
     launch_matvec(*layer.gdn.beta_alpha.tensor, mixed_, lo_inject_, stream_);
     gdn_gates_kernel<<<(heads + 31) / 32, 32, 0, stream_>>>(
-        reinterpret_cast<const float*>(layer.gdn.a.tensor->data),
-        reinterpret_cast<const float*>(layer.gdn.dt_bias.tensor->data), lo_inject_,
+        reinterpret_cast<const float*>(device_weight(layer.gdn.a.tensor)),
+        reinterpret_cast<const float*>(device_weight(layer.gdn.dt_bias.tensor)), lo_inject_,
         gdn_gate_, gdn_beta_, heads);
 
     gdn_conv_kernel<<<(static_cast<int>(plan_.conv_channels) + kThreads - 1) / kThreads,
                       kThreads, 0, stream_>>>(
         conv_, qkv_,
-        conv_state, reinterpret_cast<const float*>(layer.gdn.conv.tensor->data),
+        conv_state, reinterpret_cast<const float*>(device_weight(layer.gdn.conv.tensor)),
         static_cast<int>(plan_.conv_channels), static_cast<int>(plan_.conv_kernel));
     // silu in place
     silu_scale_kernel<<<(static_cast<int>(plan_.conv_channels) + kThreads - 1) / kThreads,
@@ -751,7 +783,7 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
                                                 gdn_beta_, recurrent, gdn_out_, key_heads,
                                                 heads, dk, dv);
     gdn_norm_gate_kernel<<<heads, 128, 0, stream_>>>(
-        gdn_out_, z_, reinterpret_cast<const float*>(layer.gdn.norm.tensor->data), dv,
+        gdn_out_, z_, reinterpret_cast<const float*>(device_weight(layer.gdn.norm.tensor)), dv,
         plan_.rms_epsilon);
     matvec(layer.gdn.out, gdn_out_, block_out_);
     hc_combine(residual, block_out_, inject_);
@@ -781,10 +813,10 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     split_q_gate_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
                           stream_>>>(q_full_, q_, q_gate_, q_heads, head_dim);
     head_rmsnorm_kernel<<<q_heads, 128, 0, stream_>>>(
-        q_, reinterpret_cast<const float*>(layer.attention.q_norm.tensor->data),
+        q_, reinterpret_cast<const float*>(device_weight(layer.attention.q_norm.tensor)),
         q_heads, head_dim, plan_.rms_epsilon);
     head_rmsnorm_kernel<<<kv_heads, 128, 0, stream_>>>(
-        k_, reinterpret_cast<const float*>(layer.attention.k_norm.tensor->data),
+        k_, reinterpret_cast<const float*>(device_weight(layer.attention.k_norm.tensor)),
         kv_heads, head_dim, plan_.rms_epsilon);
 
     const int rope_blocks = static_cast<int>((std::max(q_heads, kv_heads) *
@@ -847,16 +879,16 @@ void CudaLayerOps::run_moe(const CudaMoePlan& moe, const float* x) {
                              moe.down_exps.rows;
 
     launch_matvec(moe.gate_exps.tensor->quant_type,
-                  moe.gate_exps.tensor->data + gate_offset, x, expert_gate_,
+                  device_weight(moe.gate_exps.tensor) + gate_offset, x, expert_gate_,
                   moe.gate_exps.rows, moe.gate_exps.cols, stream_);
     launch_matvec(moe.up_exps.tensor->quant_type,
-                  moe.up_exps.tensor->data + up_offset, x, expert_up_,
+                  device_weight(moe.up_exps.tensor) + up_offset, x, expert_up_,
                   moe.up_exps.rows, moe.up_exps.cols, stream_);
     silu_mul_kernel<<<(static_cast<int>(plan_.expert_ff) + kThreads - 1) / kThreads,
                       kThreads, 0, stream_>>>(expert_gate_, expert_up_,
                                               static_cast<int>(plan_.expert_ff));
     launch_matvec(moe.down_exps.tensor->quant_type,
-                  moe.down_exps.tensor->data + down_offset, expert_gate_, expert_down_,
+                  device_weight(moe.down_exps.tensor) + down_offset, expert_gate_, expert_down_,
                   moe.down_exps.rows, moe.down_exps.cols, stream_);
     add_scaled_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads,
                         kThreads, 0, stream_>>>(moe_out_, expert_down_, host_scales_[slot],
@@ -905,8 +937,8 @@ std::unique_ptr<LayerOps> make_cuda_layer_ops(const LoadedModel& model,
                                              GdnStatePool& state_pool,
                                              BlockManager& blocks,
                                              const PagedKvLayout& layout) {
-  return std::make_unique<CudaLayerOps>(build_cuda_model_plan(model), state_pool, blocks,
-                                       layout);
+  return std::make_unique<CudaLayerOps>(build_cuda_model_plan(model), model.tensors(),
+                                       state_pool, blocks, layout);
 }
 
 }  // namespace engine
