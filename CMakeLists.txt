@@ -116,6 +116,20 @@ target_compile_options(engine_tokenizer PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 
+# OpenAI-compatible HTTP API.
+find_package(Threads REQUIRED)
+add_library(engine_api STATIC
+    src/api/json.cpp
+    src/api/streaming.cpp
+    src/api/openai_handlers.cpp
+    src/api/server.cpp)
+add_library(engine::api ALIAS engine_api)
+target_include_directories(engine_api PUBLIC src)
+target_link_libraries(engine_api PUBLIC engine_tokenizer httplib::httplib Threads::Threads)
+target_compile_options(engine_api PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 # Next-step KV prefetcher.
 add_library(engine_prefetcher STATIC
     src/prefetcher/prefetcher.cpp)
@@ -250,4 +264,12 @@ if(BUILD_TESTING)
     add_executable(prefetcher_test tests/prefetcher/test_prefetcher.cpp)
     target_link_libraries(prefetcher_test PRIVATE engine_prefetcher)
     add_test(NAME prefetcher_test COMMAND prefetcher_test)
+
+    add_executable(openai_handlers_test tests/api/test_openai_handlers.cpp)
+    target_link_libraries(openai_handlers_test PRIVATE engine_api)
+    add_test(NAME openai_handlers_test COMMAND openai_handlers_test)
+
+    add_executable(api_server_test tests/api/test_api_server.cpp)
+    target_link_libraries(api_server_test PRIVATE engine_api)
+    add_test(NAME api_server_test COMMAND api_server_test)
 endif()
