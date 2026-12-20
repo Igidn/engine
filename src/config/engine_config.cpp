@@ -171,8 +171,7 @@ std::string_view to_string(KvDtype dtype) {
 
 std::vector<std::string> validate_config(const EngineConfig& cfg) {
     std::vector<std::string> errors;
-    if (cfg.api_port == 0 || cfg.api_port > 65535)
-        errors.push_back("api_port must be in 1..65535");
+    if (cfg.api_port > 65535) errors.push_back("api_port must be in 0..65535");
     if (cfg.chunked_prefill_tokens < 512 || cfg.chunked_prefill_tokens > 2048)
         errors.push_back("chunked_prefill_tokens must be in 512..2048");
     if (cfg.gpu_pool_tokens == 0) errors.push_back("gpu_pool_tokens must be > 0");

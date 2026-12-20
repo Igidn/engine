@@ -54,7 +54,7 @@ struct EngineConfig {
     // stream counts and while drafts keep being accepted.
     std::uint32_t mtp_max_running_seqs = 1;
     float mtp_min_acceptance = 0.3f;
-    std::uint32_t api_port = 8080;
+    std::uint32_t api_port = 8080;  // 0 = bind any free port
 };
 
 // Returns human-readable problems; empty means valid. Budgets are hard caps

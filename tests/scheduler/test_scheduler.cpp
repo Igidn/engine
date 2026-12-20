@@ -180,6 +180,20 @@ void test_snapshot_preemption() {
     (void)b;
 }
 
+void test_cancel() {
+    engine::Scheduler scheduler({.chunked_prefill_tokens = 8, .max_running_seqs = 2});
+    const engine::SeqId id = scheduler.submit({{1, 2, 3}, 5});
+    CHECK(scheduler.step().items.size() == 1);
+    CHECK(scheduler.logical_tokens_in_use() == 3 + 5);
+    scheduler.cancel(id);
+    CHECK(scheduler.finished(id));
+    CHECK(scheduler.running_count() == 0);
+    CHECK(scheduler.logical_tokens_in_use() == 0);
+    CHECK(scheduler.step().items.empty());
+    scheduler.cancel(id);  // idempotent
+    scheduler.cancel(999);  // unknown
+}
+
 void test_missing_output_and_argmax() {
     engine::Scheduler scheduler({.chunked_prefill_tokens = 8, .max_running_seqs = 2});
     const engine::SeqId id = scheduler.submit({{1, 2}, 0});
@@ -202,6 +216,7 @@ int main() {
     test_admission_limits();
     test_recompute_preemption();
     test_snapshot_preemption();
+    test_cancel();
     test_missing_output_and_argmax();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";

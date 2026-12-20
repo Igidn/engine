@@ -57,6 +57,14 @@ GdnStateLayout compute_layout(const ModelDesc& desc) {
   return compute_layout(desc, derive_gdn_dims(desc));
 }
 
+std::uint64_t gdn_state_stride(const GdnStateLayout& layout) {
+  std::uint64_t alignment = 1;
+  for (const GdnLayerLayout& layer : layout.layers)
+    alignment = std::max<std::uint64_t>(
+        alignment, layer.alignment_bytes <= 1 ? 1u : layer.alignment_bytes);
+  return round_up(layout.state_bytes_per_seq(), alignment);
+}
+
 GdnStatePool::GdnStatePool(std::uint8_t* arena, std::uint64_t arena_bytes,
                            std::size_t capacity, GdnStateLayout layout,
                            GdnStateCopyOps copy_ops)
@@ -67,10 +75,7 @@ GdnStatePool::GdnStatePool(std::uint8_t* arena, std::uint64_t arena_bytes,
   if (capacity == 0) throw std::invalid_argument("GdnStatePool: zero capacity");
   if (layout_.empty()) throw std::invalid_argument("GdnStatePool: empty layout");
 
-  alignment_ = 1;
-  for (const GdnLayerLayout& layer : layout_.layers)
-    alignment_ = std::max(alignment_, layer.alignment_bytes <= 1 ? 1u : layer.alignment_bytes);
-  stride_ = round_up(layout_.state_bytes_per_seq(), alignment_);
+  stride_ = gdn_state_stride(layout_);
   if (stride_ == 0) throw std::invalid_argument("GdnStatePool: zero state per sequence");
   if (arena_bytes < static_cast<std::uint64_t>(capacity) * stride_)
     throw std::invalid_argument("GdnStatePool: arena too small for capacity");

@@ -31,6 +31,10 @@ GdnModelDims derive_gdn_dims(const ModelDesc& desc);
 GdnStateLayout compute_layout(const ModelDesc& desc, const GdnModelDims& dims);
 GdnStateLayout compute_layout(const ModelDesc& desc);
 
+// Per-sequence pool stride: state_bytes_per_seq() rounded up to the largest
+// layer alignment. The arena must hold capacity * stride.
+std::uint64_t gdn_state_stride(const GdnStateLayout& layout);
+
 // Copies state bytes between the pool arena and host snapshots. A null
 // function pointer means memcpy, which is valid for host-accessible arenas
 // (host memory or pinned mapped memory); a device-resident arena supplies
@@ -88,7 +92,6 @@ class GdnStatePool {
 
   std::uint8_t* arena_ = nullptr;
   std::uint64_t stride_ = 0;
-  std::uint32_t alignment_ = 1;
   std::size_t capacity_ = 0;
   std::size_t in_use_ = 0;
   GdnStateLayout layout_;

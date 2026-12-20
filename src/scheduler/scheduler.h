@@ -50,6 +50,9 @@ class Scheduler {
   void on_step_done(const EngineStepOutput& output);
 
   void preempt(SeqId seq, PreemptionMode mode);
+  // Drops a request from every queue and releases its reservation. Its
+  // generated tokens stay readable until the scheduler is destroyed.
+  void cancel(SeqId seq);
 
   std::size_t waiting_count() const { return waiting_.size(); }
   std::size_t running_count() const { return running_.size(); }

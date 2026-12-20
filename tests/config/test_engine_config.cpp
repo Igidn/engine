@@ -118,7 +118,7 @@ void test_cli_flags_and_errors() {
     CHECK_THROWS(load({"--shape", "standard"}));        // removed: one profile
     CHECK_THROWS(load({"--idle-timeout-s", "300"}));     // removed: always-on
     CHECK_THROWS(load({"--api-port", "70000"}));
-    CHECK_THROWS(load({"--api-port", "0"}));
+    CHECK(load({"--api-port", "0"}).api_port == 0);  // ephemeral port
     CHECK_THROWS(load({"--chunked-prefill-tokens", "256"}));
     CHECK_THROWS(load({"--chunked-prefill-tokens", "4096"}));
     CHECK_THROWS(load({"--host-pool-bytes", "26GiB"}));  // above pinned cap

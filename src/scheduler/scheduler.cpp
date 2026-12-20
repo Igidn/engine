@@ -177,6 +177,20 @@ void Scheduler::preempt(SeqId id, PreemptionMode mode) {
   waiting_.push_front(id);
 }
 
+void Scheduler::cancel(SeqId id) {
+  const auto it = requests_.find(id);
+  if (it == requests_.end() || it->second.finished) return;
+  RequestState& state = it->second;
+  remove(running_, id);
+  remove(waiting_, id);
+  remove(swapped_, id);
+  if (state.admitted) {
+    logical_used_ -= std::min(logical_used_, state.logical_reservation);
+    state.admitted = false;
+  }
+  state.finished = true;
+}
+
 const Sequence* Scheduler::find(SeqId id) const {
   const auto it = requests_.find(id);
   return it == requests_.end() ? nullptr : &it->second.seq;

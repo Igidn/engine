@@ -182,6 +182,33 @@ target_compile_options(engine_state PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 
+# Engine wiring: object graph, step loop, API bridge.
+add_library(engine_runtime STATIC
+    src/engine/engine.cpp)
+add_library(engine::runtime ALIAS engine_runtime)
+target_include_directories(engine_runtime PUBLIC src)
+target_link_libraries(engine_runtime PUBLIC
+    engine_config
+    engine_kv
+    engine_gguf
+    engine_tokenizer
+    engine_ngram
+    engine_state
+    engine_scheduler
+    engine_prefetcher
+    engine_executor
+    engine_api)
+if(CUDAToolkit_FOUND)
+    target_link_libraries(engine_runtime PUBLIC engine_kernels)
+endif()
+target_compile_options(engine_runtime PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
+add_executable(engine_main src/main.cpp)
+target_link_libraries(engine_main PRIVATE engine_runtime)
+set_target_properties(engine_main PROPERTIES OUTPUT_NAME engine)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine_config_test tests/config/test_engine_config.cpp)
@@ -278,4 +305,8 @@ if(BUILD_TESTING)
     add_executable(api_server_test tests/api/test_api_server.cpp)
     target_link_libraries(api_server_test PRIVATE engine_api)
     add_test(NAME api_server_test COMMAND api_server_test)
+
+    add_executable(engine_test tests/engine/test_engine.cpp)
+    target_link_libraries(engine_test PRIVATE engine_runtime)
+    add_test(NAME engine_test COMMAND engine_test)
 endif()
