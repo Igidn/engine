@@ -1112,6 +1112,14 @@ void CudaLayerOps::moe(LayerContext& ctx) {
       dump("hc_mixed-" + std::to_string(ctx.layer), mixed_, plan_.hidden_dim);
     }
     run_moe(layer.moe, mixed_);
+    if (t + 1 == ctx.tokens.size()) {
+      const std::string il = std::to_string(ctx.layer);
+      dump("ffn_moe_logits-" + il, router_, plan_.n_experts);
+      dump("ffn_moe_weights-" + il, expert_scales_, plan_.top_k);
+      dump("ffn_moe_out-" + il, moe_out_, plan_.hidden_dim);
+      dump("ffn_shexp-" + il, shared_out_, plan_.hidden_dim);
+      dump("shared_expert_gate-" + il, shared_scale_, 1);
+    }
     add_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads, kThreads,
                  0, stream_>>>(moe_out_, shared_out_, static_cast<int>(plan_.hidden_dim));
     if (t + 1 == ctx.tokens.size())
