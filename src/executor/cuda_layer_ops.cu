@@ -284,10 +284,11 @@ __global__ void gdn_delta_kernel(const float* q, const float* k, const float* v,
   }
   __syncthreads();
 
+  const float output_scale = rsqrtf(static_cast<float>(dv));
   for (int j = threadIdx.x; j < dv; j += blockDim.x) {
     float sum = 0.0f;
     for (int i = 0; i < dk; ++i) sum += qh[i] * matrix[i * dv + j];
-    out[head * dv + j] = sum;
+    out[head * dv + j] = sum * output_scale;
   }
 }
 
