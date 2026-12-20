@@ -213,6 +213,10 @@ add_executable(engine_main src/main.cpp)
 target_link_libraries(engine_main PRIVATE engine_runtime)
 set_target_properties(engine_main PROPERTIES OUTPUT_NAME engine)
 
+# GGUF header dump used during model bring-up (no tensor data read).
+add_executable(model_info tools/model_info/main.cpp)
+target_link_libraries(model_info PRIVATE engine_gguf)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine_config_test tests/config/test_engine_config.cpp)
