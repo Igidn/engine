@@ -468,13 +468,15 @@ ENGINE_HD inline float block_element(const BlockIQ3S& block, int index) {
 ENGINE_HD inline float block_element(const BlockIQ4Xs& block, int index) {
   const int ib = index / 32;
   const int within = index % 32;
-  const int il = within / 4;
-  const int j = within % 4;
+  const int half = within / 16;
+  const int position = within % 16;
+  const int il = position / 4;
+  const int j = position % 4;
   const std::uint8_t q = block.qs[16 * ib + 4 * il + j];
   const int scale = ((block.scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) |
                     ((static_cast<int>(block.scales_h >> (2 * ib)) & 3) << 4);
   const float d = half_to_float(block.d) * static_cast<float>(scale - 32);
-  const int nibble = within < 16 ? (q & 0xF) : (q >> 4);
+  const int nibble = half == 0 ? (q & 0xF) : (q >> 4);
   return d * static_cast<float>(iq4nl_value(nibble));
 }
 
