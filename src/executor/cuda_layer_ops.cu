@@ -577,18 +577,6 @@ void CudaLayerOps::upload_weights(std::span<const TensorView> tensors) {
   for (const TensorView& tensor : tensors) {
     if (plan_.ple_table.tensor != nullptr && &tensor == plan_.ple_table.tensor)
       continue;  // the n-gram table stays in host memory and is gathered sparsely
-    if (tensor.quant_type == GgufType::F32 &&
-        (tensor.name == "blk.0.hc_attn_norm.weight" ||
-         tensor.name == "blk.3.attn_q_norm.weight" ||
-         tensor.name == "blk.0.ssm_a" || tensor.name == "blk.0.ssm_dt.bias" ||
-         tensor.name == "blk.0.ssm_norm.weight" || tensor.name == "output_hc_norm.weight")) {
-      const float* values = reinterpret_cast<const float*>(tensor.data);
-      float sum = 0.0f;
-      for (std::uint64_t i = 0; i < tensor.shape[0]; ++i) sum += values[i];
-      std::fprintf(stderr, "DEBUG %s n=%llu mean=%.4f first=%.4f %.4f %.4f\n",
-                   tensor.name.c_str(), (unsigned long long) tensor.shape[0],
-                   sum / tensor.shape[0], values[0], values[1], values[2]);
-    }
     const std::uint64_t bytes = quantized_row_bytes(tensor.quant_type, tensor.shape[0]) *
                                 (tensor.shape.size() > 1 ? tensor.shape[1] : 1) *
                                 (tensor.shape.size() > 2 ? tensor.shape[2] : 1);
