@@ -27,6 +27,7 @@ struct CliOptions {
     std::uint32_t max_new_tokens = 64;
     std::filesystem::path golden;
     std::vector<std::string> suites;
+    std::string golden_entry;
     std::filesystem::path output;
     std::uint32_t top_k = 20;
     bool help = false;
@@ -41,6 +42,7 @@ Run modes:
   --golden DIR                 replay the golden dataset in DIR and emit
                                engine output JSONL for compare_golden
   --golden-suite NAME          restrict --golden to a suite (repeatable)
+  --golden-entry ID            replay only one golden entry
   --output FILE                write the JSONL report to FILE (default stdout)
   --max-new-tokens N           generation cap (default 64; golden entries use
                                their recorded n_predict_requested)
@@ -96,6 +98,8 @@ CliOptions parse_cli(int argc, char** argv, std::vector<std::string>& passthroug
             options.golden = take_value(argc, argv, i, "golden");
         } else if (matches(argument, "golden-suite")) {
             options.suites.push_back(take_value(argc, argv, i, "golden-suite"));
+        } else if (matches(argument, "golden-entry")) {
+            options.golden_entry = take_value(argc, argv, i, "golden-entry");
         } else if (matches(argument, "output")) {
             options.output = take_value(argc, argv, i, "output");
         } else if (matches(argument, "top-k-logprobs")) {
@@ -207,6 +211,9 @@ int run_golden(engine::Engine& engine, const CliOptions& options) {
         while (std::getline(lines, line)) {
             if (line.empty()) continue;
             const engine::JsonValue record = engine::parse_json(line);
+            if (!options.golden_entry.empty() &&
+                record.at("id").as_string() != options.golden_entry)
+                continue;
             std::vector<engine::TokenId> prompt;
             for (const engine::JsonValue& id : record.at("prompt_token_ids").as_array())
                 prompt.push_back(static_cast<engine::TokenId>(id.as_number()));
