@@ -89,7 +89,8 @@ if(CUDAToolkit_FOUND)
         src/kernels/gdn_decode.cu
         src/kernels/indexer.cu
         src/kernels/sparse_attention_contiguous.cu
-        src/kernels/sparse_attention_paged.cu)
+        src/kernels/sparse_attention_paged.cu
+        src/kernels/mtp_head.cu)
     add_library(engine::kernels ALIAS engine_kernels)
     target_include_directories(engine_kernels PUBLIC src)
     target_link_libraries(engine_kernels PUBLIC CUDA::cudart engine_gguf)
@@ -128,7 +129,8 @@ target_compile_options(engine_scheduler PRIVATE
 add_library(engine_executor STATIC
     src/executor/executor.cpp
     src/executor/layers.cpp
-    src/executor/forward.cpp)
+    src/executor/forward.cpp
+    src/executor/mtp_verify.cpp)
 add_library(engine::executor ALIAS engine_executor)
 target_include_directories(engine_executor PUBLIC src)
 target_compile_options(engine_executor PRIVATE
@@ -226,6 +228,10 @@ if(BUILD_TESTING)
     add_executable(executor_test tests/executor/test_executor.cpp)
     target_link_libraries(executor_test PRIVATE engine_executor)
     add_test(NAME executor_test COMMAND executor_test)
+
+    add_executable(mtp_head_test tests/executor/test_mtp_head.cpp)
+    target_link_libraries(mtp_head_test PRIVATE engine_executor)
+    add_test(NAME mtp_head_test COMMAND mtp_head_test)
 
     add_executable(scheduler_test tests/scheduler/test_scheduler.cpp)
     target_link_libraries(scheduler_test PRIVATE engine_scheduler)
