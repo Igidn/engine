@@ -851,6 +851,8 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
   ple_gate_kernel<<<1, kThreads, 0, stream_>>>(
       ple_gated_, ple_key_, ple_query_, ple_value_, static_cast<int>(plan_.hidden_dim),
       static_cast<int>(plan_.hc));
+  dump("ple_embd", ple_emb_, static_cast<std::size_t>(plan_.ple_head_dim) * plan_.ple_heads);
+  dump("ple_gated_value-" + std::to_string(plan_.ple_layer), ple_gated_, plan_.hc_dim);
   grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
       ple_gated_, ple_gated_, reinterpret_cast<const float*>(device_weight(ple.norm_conv.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
@@ -891,6 +893,7 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
   silu_scale_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads,
                       kThreads, 0, stream_>>>(ple_conv_, ple_conv_, 1.0f,
                                              static_cast<int>(plan_.hc_dim));
+  dump("ple_conv_out-" + std::to_string(plan_.ple_layer), ple_conv_, plan_.hc_dim);
 
   add_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
                stream_>>>(residual, ple_gated_, static_cast<int>(plan_.hc_dim));
