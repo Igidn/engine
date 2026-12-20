@@ -763,12 +763,10 @@ void CudaLayerOps::allocate_scratch() {
       static_cast<std::uint64_t>(plan_.n_experts),   // router
       static_cast<std::uint64_t>(plan_.top_k),       // expert ids
       static_cast<std::uint64_t>(plan_.top_k),       // expert scales
-      static_cast<std::uint64_t>(plan_.expert_ff),   // expert gate
-      static_cast<std::uint64_t>(plan_.expert_ff),   // expert up
-      static_cast<std::uint64_t>(hidden),            // expert down
+      static_cast<std::uint64_t>(plan_.top_k) * plan_.expert_ff,  // expert gate
+      static_cast<std::uint64_t>(plan_.top_k) * hidden,            // expert down
       static_cast<std::uint64_t>(hidden),            // moe out
       static_cast<std::uint64_t>(plan_.shared_ff),   // shared gate
-      static_cast<std::uint64_t>(plan_.shared_ff),   // shared up
       static_cast<std::uint64_t>(hidden),            // shared out
       1,                                            // shared scale
       static_cast<std::uint64_t>(plan_.vocab_size),  // logits
@@ -825,6 +823,10 @@ void CudaLayerOps::allocate_scratch() {
   ple_value_ = carve(hidden);
   ple_gated_ = carve(hc_dim);
   ple_conv_ = carve(hc_dim);
+  // The size table and the carve list must agree exactly, or later buffers
+  // silently point past the allocation.
+  if (cursor != scratch_ + total)
+    throw std::runtime_error("cuda backend: scratch size table does not match the carve list");
 
   ple_emb_host_.assign(static_cast<std::size_t>(plan_.ple_head_dim) * plan_.ple_heads, 0.0f);
   ple_conv_host_.assign(hc_dim, 0.0f);
