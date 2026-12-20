@@ -199,10 +199,11 @@ target_link_libraries(engine_runtime PUBLIC
     engine_state
     engine_scheduler
     engine_prefetcher
-    engine_executor
     engine_api)
 if(CUDAToolkit_FOUND)
-    target_link_libraries(engine_runtime PUBLIC engine_kernels)
+    target_link_libraries(engine_runtime PUBLIC engine_kernels engine_executor)
+else()
+    target_link_libraries(engine_runtime PUBLIC engine_executor)
 endif()
 target_compile_options(engine_runtime PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
