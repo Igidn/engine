@@ -188,6 +188,8 @@ struct Engine::Impl {
   void initialize();
   void create_executor();
   bool step_once();
+  bool step_with_capture(SeqId* capture,
+                         std::vector<std::vector<float>>* captured_logits);
   void allocate_gpu_pool();
 
   EngineConfig config;
@@ -360,7 +362,8 @@ void Engine::Impl::create_executor() {
   executor = std::make_unique<Executor>(model->desc(), *layer_ops);
 }
 
-bool Engine::Impl::step_once() {
+bool Engine::Impl::step_with_capture(
+    SeqId* capture, std::vector<std::vector<float>>* captured_logits) {
   if (!initialized) throw std::runtime_error("engine: initialize() first");
   if (!executor) throw std::runtime_error("engine: no compute backend installed");
 
@@ -373,10 +376,25 @@ bool Engine::Impl::step_once() {
 
   step_selections.clear();
   const EngineStepOutput output = executor->step(*accessor, input, &hooks);
+
+  std::vector<float> captured;
+  std::size_t before = 0;
+  if (capture != nullptr) {
+    if (const SeqStepOutput* result = output.find(*capture))
+      captured = result->next_token_logits;
+    std::lock_guard<std::mutex> lock(scheduler_mutex);
+    before = scheduler->generated(*capture).size();
+  }
   {
     std::lock_guard<std::mutex> lock(scheduler_mutex);
     scheduler->on_step_done(output);
   }
+  if (capture != nullptr && captured_logits != nullptr) {
+    std::lock_guard<std::mutex> lock(scheduler_mutex);
+    if (scheduler->generated(*capture).size() > before && !captured.empty())
+      captured_logits->push_back(std::move(captured));
+  }
+
   service->publish();
   for (const auto& [seq, selections] : step_selections)
     prefetcher->on_step_boundary(step_index, seq, selections);
@@ -384,6 +402,8 @@ bool Engine::Impl::step_once() {
   ++step_index;
   return true;
 }
+
+bool Engine::Impl::step_once() { return step_with_capture(nullptr, nullptr); }
 
 Engine::Engine(EngineConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
 Engine::~Engine() = default;
@@ -425,6 +445,47 @@ int Engine::run() {
 void Engine::stop() {
   impl_->stop_requested = true;
   impl_->wake_cv.notify_all();
+}
+
+GenerationTrace Engine::generate(std::span<const TokenId> prompt, std::uint32_t max_tokens) {
+  if (prompt.empty()) throw std::invalid_argument("engine: empty prompt");
+  if (max_tokens == 0) throw std::invalid_argument("engine: max_tokens must be > 0");
+  impl_->initialize();
+  if (!impl_->executor) throw std::runtime_error("engine: no compute backend installed");
+
+  SeqId seq = kInvalidSeqId;
+  {
+    std::lock_guard<std::mutex> lock(impl_->scheduler_mutex);
+    seq = impl_->scheduler->submit(
+        {std::vector<TokenId>(prompt.begin(), prompt.end()), max_tokens});
+  }
+
+  GenerationTrace trace;
+  const std::uint64_t guard_limit = (prompt.size() + max_tokens) * 4 + 64;
+  for (std::uint64_t guard = 0; guard < guard_limit; ++guard) {
+    bool finished = false;
+    {
+      std::lock_guard<std::mutex> lock(impl_->scheduler_mutex);
+      finished = impl_->scheduler->finished(seq);
+    }
+    if (finished) break;
+    if (!impl_->step_with_capture(&seq, &trace.logits))
+      throw std::runtime_error("engine: generation stalled");
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->scheduler_mutex);
+    if (!impl_->scheduler->finished(seq))
+      throw std::runtime_error("engine: generation did not finish");
+    trace.tokens = impl_->scheduler->generated(seq);
+  }
+  trace.logits.resize(trace.tokens.size());
+  return trace;
+}
+
+const Tokenizer& Engine::tokenizer() const {
+  if (!impl_->tokenizer) throw std::logic_error("engine: not initialized");
+  return *impl_->tokenizer;
 }
 
 const EngineConfig& Engine::config() const { return impl_->config; }

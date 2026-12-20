@@ -133,6 +133,38 @@ void test_drive_steps() {
     CHECK(streamed == generated);
 }
 
+void test_generate_trace() {
+    const test_support::TempDir dir;
+    write_model(dir.path);
+    engine::Engine engine(test_config(dir.path));
+    engine.initialize();
+    engine.set_layer_ops(std::make_unique<ToyLayerOps>());
+
+    const std::vector<engine::TokenId> prompt{0, 1};
+    const engine::GenerationTrace trace = engine.generate(prompt, 2);
+    CHECK(trace.tokens.size() == 2);
+    CHECK(trace.logits.size() == trace.tokens.size());
+    for (const auto& row : trace.logits) CHECK(row.size() == 8);
+    CHECK(engine.tokenizer().vocab_size() > 0);
+
+    bool threw = false;
+    try {
+        const std::vector<engine::TokenId> empty;
+        engine.generate(empty, 1);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+    threw = false;
+    try {
+        const std::vector<engine::TokenId> one{0};
+        engine.generate(one, 0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 void test_api_roundtrip() {
     const test_support::TempDir dir;
     write_model(dir.path);
@@ -220,6 +252,7 @@ void test_startup_errors() {
 
 int main() {
     test_drive_steps();
+    test_generate_trace();
     test_api_roundtrip();
     test_run_and_stop();
     test_startup_errors();

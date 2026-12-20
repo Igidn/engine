@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,7 @@
 namespace engine {
 
 class LayerOps;
+class Tokenizer;
 
 // GenerationService backed by the Scheduler: API threads submit requests and
 // block in next(); the engine loop publishes sampled tokens after every step.
@@ -56,6 +58,13 @@ class SchedulerGenerationService final : public GenerationService {
   bool stopped_ = false;
 };
 
+// Tokens produced by one direct generation, with the logits row that produced
+// each token (one row per token, in order).
+struct GenerationTrace {
+  std::vector<TokenId> tokens;
+  std::vector<std::vector<float>> logits;
+};
+
 // Wires the engine: model, tokenizer, n-gram table, KV tier (block manager over
 // the host store), GDN state pool, scheduler, prefetcher, executor and the
 // OpenAI-compatible API. The compute backend is injected because the kernels
@@ -84,7 +93,13 @@ class Engine {
   int run();
   void stop();
 
+  // Runs one prompt to completion through the scheduler/executor without the
+  // HTTP layer, capturing per-token logits. Requires a compute backend and
+  // max_tokens > 0. Throws std::runtime_error when generation stalls.
+  GenerationTrace generate(std::span<const TokenId> prompt, std::uint32_t max_tokens);
+
   const EngineConfig& config() const;
+  const Tokenizer& tokenizer() const;
   Scheduler& scheduler();
   GenerationService& generation_service();
   std::uint16_t api_port() const;
