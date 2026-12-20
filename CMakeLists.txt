@@ -82,7 +82,9 @@ if(CUDAToolkit_FOUND)
         src/kernels/quant_gemv.cu
         src/kernels/quant_gemm_moe.cu
         src/kernels/gdn_prefill.cu
-        src/kernels/gdn_decode.cu)
+        src/kernels/gdn_decode.cu
+        src/kernels/indexer.cu
+        src/kernels/sparse_attention_contiguous.cu)
     add_library(engine::kernels ALIAS engine_kernels)
     target_include_directories(engine_kernels PUBLIC src)
     target_link_libraries(engine_kernels PUBLIC CUDA::cudart engine_gguf)
@@ -171,4 +173,8 @@ if(BUILD_TESTING)
     add_executable(gdn_ops_test tests/kernels/test_gdn_ops.cpp)
     target_link_libraries(gdn_ops_test PRIVATE engine_state)
     add_test(NAME gdn_ops_test COMMAND gdn_ops_test)
+
+    add_executable(sparse_attention_test tests/kernels/test_sparse_attention.cpp)
+    target_include_directories(sparse_attention_test PRIVATE src)
+    add_test(NAME sparse_attention_test COMMAND sparse_attention_test)
 endif()
