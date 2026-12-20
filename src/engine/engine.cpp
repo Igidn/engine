@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "config/memory_budget.h"
+#include "executor/cuda_layer_ops.h"
 #include "executor/executor.h"
 #include "gguf/gguf_loader.h"
 #include "gguf/gguf_reader.h"
@@ -31,12 +32,26 @@ namespace {
 constexpr std::uint32_t kMaxSequences = 8;
 constexpr std::uint32_t kStateAlignment = 256;
 
-std::uint64_t kv_block_bytes_for(const EngineConfig& config, const ModelDesc& desc) {
-  const std::uint64_t layers =
-      desc.qsa_layers.empty() ? 10 : static_cast<std::uint64_t>(desc.qsa_layers.size());
-  const std::uint64_t per_layer = bytes_per_token(config.kv_dtype) / layers;
-  return static_cast<std::uint64_t>(kPhysicalBlockTokens) * per_layer;
+// One physical KV block holds kPhysicalBlockTokens tokens of one QSA layer,
+// each token row being k then v (kv_heads * head_dim floats each) in fp32.
+std::uint64_t kv_block_bytes_for(const ModelDesc& desc) {
+  const std::uint64_t row_floats = 2ULL * desc.kv_heads * desc.head_dim;
+  return static_cast<std::uint64_t>(kPhysicalBlockTokens) * row_floats * sizeof(float);
 }
+
+#if defined(ENGINE_HAS_CUDA) && ENGINE_HAS_CUDA
+void state_to_host(void* dst, const void* src, std::size_t bytes, void*) {
+  cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost);
+}
+
+void state_from_host(void* dst, const void* src, std::size_t bytes, void*) {
+  cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice);
+}
+
+GdnStateCopyOps cuda_state_copy_ops() {
+  return GdnStateCopyOps{state_to_host, state_from_host, nullptr};
+}
+#endif
 
 }  // namespace
 
@@ -162,6 +177,7 @@ struct Engine::Impl {
     if (api) api->stop();
 #if defined(ENGINE_HAS_CUDA) && ENGINE_HAS_CUDA
     if (gpu_pool != nullptr) cudaFree(gpu_pool);
+    if (state_device != nullptr) cudaFree(state_device);
 #endif
     if (!file_tier_path.empty()) {
       std::error_code error;
@@ -191,6 +207,9 @@ struct Engine::Impl {
 
   std::unique_ptr<BlockManager> blocks;
   std::vector<std::uint8_t> state_storage;
+#if defined(ENGINE_HAS_CUDA) && ENGINE_HAS_CUDA
+  std::uint8_t* state_device = nullptr;
+#endif
   std::unique_ptr<GdnStatePool> state_pool;
 
   std::mutex scheduler_mutex;
@@ -246,9 +265,9 @@ void Engine::Impl::initialize() {
     ngram->pretouch_async();
   }
 
-  kv_block_bytes = kv_block_bytes_for(config, model->desc());
+  kv_block_bytes = kv_block_bytes_for(model->desc());
   if (kv_block_bytes == 0)
-    throw std::runtime_error("engine: KV bytes per token are smaller than the QSA layer count");
+    throw std::runtime_error("engine: model has no KV geometry");
   if (config.host_pool_bytes < kv_block_bytes)
     throw std::runtime_error("engine: host_pool_bytes must hold at least one KV block");
 
@@ -277,16 +296,34 @@ void Engine::Impl::initialize() {
   blocks = std::make_unique<BlockManager>(
       BlockManager::Config{gpu_blocks, host_blocks, kv_block_bytes, gpu_pool}, *host_store);
 
+  PagedKvLayout kv_layout;
+  kv_layout.gpu_pool = gpu_pool;
+  kv_layout.gpu_block_bytes = kv_block_bytes;
+  if (ram_store) {
+    kv_layout.host_pool = ram_store->mapped_block(0);
+    kv_layout.host_block_bytes = kv_block_bytes;
+  }
+
   const GdnStateLayout layout = compute_layout(model->desc());
   if (!layout.empty()) {
     const std::uint64_t stride = gdn_state_stride(layout);
     const std::size_t bytes = static_cast<std::size_t>(kMaxSequences * stride);
+#if defined(ENGINE_HAS_CUDA) && ENGINE_HAS_CUDA
+    if (cudaMalloc(reinterpret_cast<void**>(&state_device), bytes + kStateAlignment) !=
+        cudaSuccess) {
+      cudaGetLastError();
+      throw std::runtime_error("engine: cannot allocate the GDN state arena");
+    }
+    state_pool = std::make_unique<GdnStatePool>(state_device, bytes, kMaxSequences,
+                                               layout, cuda_state_copy_ops());
+#else
     state_storage.assign(bytes + kStateAlignment, 0);
     auto* aligned = state_storage.data();
     const std::uintptr_t misalignment =
         reinterpret_cast<std::uintptr_t>(aligned) % kStateAlignment;
     if (misalignment != 0) aligned += kStateAlignment - misalignment;
     state_pool = std::make_unique<GdnStatePool>(aligned, bytes, kMaxSequences, layout);
+#endif
   }
 
   const MemoryBudget budget = compute_budget(config);
@@ -296,13 +333,6 @@ void Engine::Impl::initialize() {
   scheduler = std::make_unique<Scheduler>(scheduler_config);
   prefetcher = std::make_unique<Prefetcher>(*blocks);
 
-  PagedKvLayout kv_layout;
-  kv_layout.gpu_pool = gpu_pool;
-  kv_layout.gpu_block_bytes = kv_block_bytes;
-  if (ram_store) {
-    kv_layout.host_pool = ram_store->mapped_block(0);
-    kv_layout.host_block_bytes = kv_block_bytes;
-  }
   accessor = std::make_unique<PagedKvAccessor>(*blocks, kv_layout);
 
   service = std::make_unique<SchedulerGenerationService>(*scheduler, scheduler_mutex);
@@ -317,6 +347,10 @@ void Engine::Impl::initialize() {
     prefetcher->on_early_indexer(seq, selection);
   };
 
+#if defined(ENGINE_HAS_CUDA) && ENGINE_HAS_CUDA
+  if (layer_ops == nullptr && state_pool != nullptr)
+    layer_ops = make_cuda_layer_ops(*model, *state_pool, *blocks, kv_layout);
+#endif
   if (layer_ops) create_executor();
   initialized = true;
 }

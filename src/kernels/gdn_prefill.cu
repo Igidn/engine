@@ -48,6 +48,20 @@ __global__ void gdn_layer_kernel(float* state, const float* input, int tokens,
   }
 }
 
+void launch_layer(const GdnLayerLayout& layer, std::uint64_t state_offset_bytes,
+                  std::uint8_t* state_ptr, const float* chunk_input,
+                  std::uint32_t chunk_len, int token_stride, int layer_input_offset,
+                  cudaStream_t stream) {
+  auto* state = reinterpret_cast<float*>(state_ptr);
+  float* layer_state = state + state_offset_bytes / sizeof(float);
+  const int shared_bytes =
+      static_cast<int>((layer.head_dim_k + layer.head_dim_v) * sizeof(float));
+  gdn_layer_kernel<<<layer.num_heads, 128, shared_bytes, stream>>>(
+      layer_state, chunk_input, static_cast<int>(chunk_len),
+      static_cast<int>(layer.num_heads), static_cast<int>(layer.head_dim_k),
+      static_cast<int>(layer.head_dim_v), token_stride, layer_input_offset);
+}
+
 }  // namespace
 
 void gdn_prefill_chunk(const GdnStateLayout& layout, std::uint8_t* state_ptr,
@@ -57,22 +71,32 @@ void gdn_prefill_chunk(const GdnStateLayout& layout, std::uint8_t* state_ptr,
   if (state_ptr == nullptr || chunk_input == nullptr)
     throw std::invalid_argument("gdn_prefill_chunk: null buffer");
 
-  auto* state = reinterpret_cast<float*>(state_ptr);
   const auto token_stride = static_cast<int>(gdn_token_input_floats(layout));
   int layer_input_offset = 0;
   for (const GdnLayerLayout& layer : layout.layers) {
     const std::uint64_t state_offset = layout.offset_of(layer.layer).value_or(0);
-    float* layer_state = state + state_offset / sizeof(float);
-    const int shared_bytes =
-        static_cast<int>((layer.head_dim_k + layer.head_dim_v) * sizeof(float));
-    gdn_layer_kernel<<<layer.num_heads, 128, shared_bytes,
-                       static_cast<cudaStream_t>(stream)>>>(
-        layer_state, chunk_input, static_cast<int>(chunk_len),
-        static_cast<int>(layer.num_heads), static_cast<int>(layer.head_dim_k),
-        static_cast<int>(layer.head_dim_v), token_stride, layer_input_offset);
+    launch_layer(layer, state_offset, state_ptr, chunk_input, chunk_len,
+                 token_stride, layer_input_offset, static_cast<cudaStream_t>(stream));
     layer_input_offset += static_cast<int>(
         layer.num_heads * (layer.head_dim_k + layer.head_dim_v + 2));
   }
+}
+
+void gdn_layer_chunk(const GdnLayerLayout& layer, std::uint64_t state_offset_bytes,
+                     std::uint8_t* state_ptr, const float* chunk_input,
+                     std::uint32_t chunk_len, void* stream) {
+  if (chunk_len == 0) return;
+  if (state_ptr == nullptr || chunk_input == nullptr)
+    throw std::invalid_argument("gdn_layer_chunk: null buffer");
+  const auto token_stride = static_cast<int>(
+      layer.num_heads * (layer.head_dim_k + layer.head_dim_v + 2));
+  launch_layer(layer, state_offset_bytes, state_ptr, chunk_input, chunk_len,
+               token_stride, 0, static_cast<cudaStream_t>(stream));
+}
+
+void gdn_layer_step(const GdnLayerLayout& layer, std::uint64_t state_offset_bytes,
+                    std::uint8_t* state_ptr, const float* token_input, void* stream) {
+  gdn_layer_chunk(layer, state_offset_bytes, state_ptr, token_input, 1, stream);
 }
 
 }  // namespace engine

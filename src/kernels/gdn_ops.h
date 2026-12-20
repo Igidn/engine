@@ -91,4 +91,14 @@ void gdn_prefill_chunk(const GdnStateLayout& layout, std::uint8_t* state_ptr,
 void gdn_decode_step(const GdnStateLayout& layout, std::uint8_t* state_ptr,
                      const float* token_input, void* stream);
 
+// One layer only: `state_ptr` is the per-sequence state blob and
+// state_offset_bytes the layer's byte offset inside it. The executor
+// dispatches layer by layer, so it uses these instead of the whole-layout
+// wrappers above.
+void gdn_layer_chunk(const GdnLayerLayout& layer, std::uint64_t state_offset_bytes,
+                     std::uint8_t* state_ptr, const float* chunk_input,
+                     std::uint32_t chunk_len, void* stream);
+void gdn_layer_step(const GdnLayerLayout& layer, std::uint64_t state_offset_bytes,
+                    std::uint8_t* state_ptr, const float* token_input, void* stream);
+
 }  // namespace engine

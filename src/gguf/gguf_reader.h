@@ -117,6 +117,7 @@ class GgufReader {
 
   const GgufValue* find(std::string_view key) const;
   std::optional<std::uint64_t> get_u64(std::string_view key) const;
+  std::optional<double> get_f64(std::string_view key) const;
   std::optional<std::string> get_string(std::string_view key) const;
   const GgufTensorInfo* find_tensor(std::string_view name) const;
 

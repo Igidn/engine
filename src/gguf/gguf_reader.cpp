@@ -303,6 +303,11 @@ std::optional<std::uint64_t> GgufReader::get_u64(std::string_view key) const {
   return value == nullptr ? std::nullopt : value->as_u64();
 }
 
+std::optional<double> GgufReader::get_f64(std::string_view key) const {
+  const GgufValue* value = find(key);
+  return value == nullptr ? std::nullopt : value->as_f64();
+}
+
 std::optional<std::string> GgufReader::get_string(std::string_view key) const {
   const GgufValue* value = find(key);
   if (value == nullptr) return std::nullopt;

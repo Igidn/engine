@@ -90,7 +90,8 @@ if(CUDAToolkit_FOUND)
         src/kernels/indexer.cu
         src/kernels/sparse_attention_contiguous.cu
         src/kernels/sparse_attention_paged.cu
-        src/kernels/mtp_head.cu)
+        src/kernels/mtp_head.cu
+        src/executor/cuda_layer_ops.cu)
     add_library(engine::kernels ALIAS engine_kernels)
     target_include_directories(engine_kernels PUBLIC src)
     target_link_libraries(engine_kernels PUBLIC CUDA::cudart engine_gguf)
@@ -155,10 +156,11 @@ add_library(engine_executor STATIC
     src/executor/layers.cpp
     src/executor/forward.cpp
     src/executor/mtp_verify.cpp
-    src/executor/mtp_policy.cpp)
+    src/executor/mtp_policy.cpp
+    src/executor/cuda_layer_ops.cpp)
 add_library(engine::executor ALIAS engine_executor)
 target_include_directories(engine_executor PUBLIC src)
-target_link_libraries(engine_executor PUBLIC engine_config)
+target_link_libraries(engine_executor PUBLIC engine_config engine_gguf)
 target_compile_options(engine_executor PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
@@ -289,6 +291,10 @@ if(BUILD_TESTING)
     add_executable(mtp_policy_test tests/executor/test_mtp_policy.cpp)
     target_link_libraries(mtp_policy_test PRIVATE engine_executor)
     add_test(NAME mtp_policy_test COMMAND mtp_policy_test)
+
+    add_executable(cuda_layer_plan_test tests/executor/test_cuda_layer_plan.cpp)
+    target_link_libraries(cuda_layer_plan_test PRIVATE engine_executor)
+    add_test(NAME cuda_layer_plan_test COMMAND cuda_layer_plan_test)
 
     add_executable(scheduler_test tests/scheduler/test_scheduler.cpp)
     target_link_libraries(scheduler_test PRIVATE engine_scheduler)
