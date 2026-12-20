@@ -932,6 +932,8 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
   for (std::size_t t = 0; t < ctx.tokens.size(); ++t) {
     float* residual = residual_ + t * plan_.hc_dim;
     if (ctx.layer == plan_.ple_layer) ple_mix(ctx.seq.id, ctx.tokens[t], layer.ple, residual);
+    if (t + 1 == ctx.tokens.size())
+      dump("hc_input_attn-" + std::to_string(ctx.layer), residual, plan_.hc_dim);
     hc_mix(layer.attn_hc, residual, mixed_, inject_);
     if (t + 1 == ctx.tokens.size()) {
       dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
@@ -1130,6 +1132,8 @@ void CudaLayerOps::moe(LayerContext& ctx) {
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   for (std::size_t t = 0; t < ctx.tokens.size(); ++t) {
     float* residual = residual_ + t * plan_.hc_dim;
+    if (t + 1 == ctx.tokens.size())
+      dump("hc_input_ffn-" + std::to_string(ctx.layer), residual, plan_.hc_dim);
     hc_mix(layer.ffn_hc, residual, mixed_, inject_);
     if (t + 1 == ctx.tokens.size()) {
       dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
