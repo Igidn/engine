@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "executor/cuda_layer_ops.h"
+#include "executor/debug_dump.h"
 #include "kernels/quant_types.h"
 #include "kernels/sparse_attention_paged.h"
 #include "kv/block_manager.h"
@@ -496,6 +497,7 @@ class CudaLayerOps final : public LayerOps {
   void append_kv(LayerId layer, Sequence& seq, const float* k, const float* v,
                  std::uint32_t position);
   void run_moe(const CudaMoePlan& moe, const float* x);
+  void dump(const std::string& name, const float* device_data, std::size_t count);
   void ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple, float* residual);
   void ple_rows(SeqId seq, TokenId token);
 
@@ -561,6 +563,8 @@ class CudaLayerOps final : public LayerOps {
 
   std::vector<std::uint32_t> host_ids_;
   std::vector<float> host_scales_;
+  std::vector<float> dump_host_;
+  bool debug_once_ = true;
   std::map<const TensorView*, std::uint8_t*> device_weights_;
   std::vector<std::uint8_t*> weight_allocations_;
 };
@@ -727,6 +731,17 @@ void CudaLayerOps::hc_combine(float* residual, const float* block_out,
                       kThreads, 0, stream_>>>(residual, block_out, inject,
                                              static_cast<int>(plan_.hidden_dim),
                                              static_cast<int>(plan_.hc));
+}
+
+void CudaLayerOps::dump(const std::string& name, const float* device_data,
+                        std::size_t count) {
+  DebugDump& debug = DebugDump::instance();
+  if (!debug.enabled() || !debug_once_ || device_data == nullptr) return;
+  dump_host_.resize(count);
+  cudaMemcpyAsync(dump_host_.data(), device_data, count * sizeof(float),
+                  cudaMemcpyDeviceToHost, stream_);
+  cudaStreamSynchronize(stream_);
+  debug.append(name, dump_host_.data(), count);
 }
 
 void CudaLayerOps::matvec(const WeightBinding& weight, const float* x, float* y) {
@@ -907,6 +922,10 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
     float* residual = residual_ + t * plan_.hc_dim;
     if (ctx.layer == plan_.ple_layer) ple_mix(ctx.seq.id, ctx.tokens[t], layer.ple, residual);
     hc_mix(layer.attn_hc, residual, mixed_, inject_);
+    if (t + 1 == ctx.tokens.size()) {
+      dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
+      dump("hc_mixed-" + std::to_string(ctx.layer), mixed_, plan_.hidden_dim);
+    }
 
     matvec(layer.gdn.wqkv_z, mixed_, qkv_);
     CUDA_CHECK(cudaMemcpyAsync(z_, qkv_ + qkv_dim, value_dim * sizeof(float),
@@ -946,6 +965,8 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
         gdn_out_, z_, reinterpret_cast<const float*>(device_weight(layer.gdn.norm.tensor)), dv,
         plan_.rms_epsilon);
     matvec(layer.gdn.out, gdn_out_, block_out_);
+    if (t + 1 == ctx.tokens.size())
+      dump("linear_attn_out-" + std::to_string(ctx.layer), block_out_, plan_.hidden_dim);
     hc_combine(residual, block_out_, inject_);
   }
   CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -966,6 +987,10 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     const std::uint32_t position = ctx.seq.num_tokens + static_cast<std::uint32_t>(t);
     float* residual = residual_ + t * plan_.hc_dim;
     hc_mix(layer.attn_hc, residual, mixed_, inject_);
+    if (t + 1 == ctx.tokens.size()) {
+      dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
+      dump("hc_mixed-" + std::to_string(ctx.layer), mixed_, plan_.hidden_dim);
+    }
 
     matvec(layer.attention.wq, mixed_, q_full_);
     matvec(layer.attention.wk, mixed_, k_);
@@ -1002,6 +1027,8 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     gate_attention_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
                             stream_>>>(attn_out_, q_gate_, q_heads * head_dim);
     matvec(layer.attention.wo, attn_out_, block_out_);
+    if (t + 1 == ctx.tokens.size())
+      dump("attn_output-" + std::to_string(ctx.layer), block_out_, plan_.hidden_dim);
     hc_combine(residual, block_out_, inject_);
     selections.push_back(selection);
   }
@@ -1072,10 +1099,18 @@ void CudaLayerOps::moe(LayerContext& ctx) {
   for (std::size_t t = 0; t < ctx.tokens.size(); ++t) {
     float* residual = residual_ + t * plan_.hc_dim;
     hc_mix(layer.ffn_hc, residual, mixed_, inject_);
+    if (t + 1 == ctx.tokens.size()) {
+      dump("hc_norm-" + std::to_string(ctx.layer), xn_, plan_.hc_dim);
+      dump("hc_mixed-" + std::to_string(ctx.layer), mixed_, plan_.hidden_dim);
+    }
     run_moe(layer.moe, mixed_);
     add_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads, kThreads,
                  0, stream_>>>(moe_out_, shared_out_, static_cast<int>(plan_.hidden_dim));
+    if (t + 1 == ctx.tokens.size())
+      dump("ffn_out-" + std::to_string(ctx.layer), moe_out_, plan_.hidden_dim);
     hc_combine(residual, moe_out_, inject_);
+    if (t + 1 == ctx.tokens.size())
+      dump("l_last-" + std::to_string(ctx.layer), residual, plan_.hc_dim);
   }
   CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
@@ -1088,6 +1123,9 @@ void CudaLayerOps::lm_head(Sequence& seq, TokenId last_token,
   float* residual = residual_ + index * plan_.hc_dim;
   hc_mix(plan_.output_hc, residual, mixed_, nullptr);
   matvec(plan_.output, mixed_, logits_);
+  dump("result_norm", mixed_, plan_.hidden_dim);
+  dump("result_output", logits_, plan_.vocab_size);
+  debug_once_ = false;
   logits.resize(plan_.vocab_size);
   CUDA_CHECK(cudaMemcpy(logits.data(), logits_, plan_.vocab_size * sizeof(float),
                         cudaMemcpyDeviceToHost));

@@ -158,7 +158,8 @@ add_library(engine_executor STATIC
     src/executor/forward.cpp
     src/executor/mtp_verify.cpp
     src/executor/mtp_policy.cpp
-    src/executor/cuda_layer_ops.cpp)
+    src/executor/cuda_layer_ops.cpp
+    src/executor/debug_dump.cpp)
 add_library(engine::executor ALIAS engine_executor)
 target_include_directories(engine_executor PUBLIC src)
 target_link_libraries(engine_executor PUBLIC engine_config engine_gguf)
