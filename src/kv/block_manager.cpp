@@ -68,9 +68,11 @@ struct BlockManager::Impl {
   void update_refs(BlockId id) {
     const PhysicalBlock& block = blocks[id];
     for (const BlockRef& ref : block.refs) {
+      if (ref.seq == kInvalidSeqId) continue;  // cache-held reference
       if (BlockTableEntry* table_entry = entry(ref.seq, ref.layer, ref.logical)) {
         table_entry->tier = block.tier;
         table_entry->physical_slot = block.slot;
+        table_entry->refcount = block.refcount;
         table_entry->dirty = block.dirty;
       }
     }
@@ -228,10 +230,71 @@ std::span<const BlockTableEntry> BlockManager::block_table(SeqId seq, LayerId la
   return layer_it->second.span();
 }
 
+BlockTableEntry* BlockManager::find(SeqId seq, LayerId layer,
+                                    LogicalBlockId logical_block) {
+  BlockTableEntry* table_entry = impl_->entry(seq, layer, logical_block);
+  return table_entry != nullptr && table_entry->allocated() ? table_entry : nullptr;
+}
+
 const BlockTableEntry* BlockManager::find(SeqId seq, LayerId layer,
                                           LogicalBlockId logical_block) const {
   const BlockTableEntry* table_entry = impl_->entry(seq, layer, logical_block);
   return table_entry != nullptr && table_entry->allocated() ? table_entry : nullptr;
+}
+
+BlockManager::PhysicalBlockHandle BlockManager::physical_block(
+    SeqId seq, LayerId layer, LogicalBlockId logical_block) const {
+  const BlockTableEntry* table_entry = impl_->entry(seq, layer, logical_block);
+  if (table_entry == nullptr || !table_entry->allocated()) return kInvalidBlockId;
+  const auto id = impl_->physical_of(table_entry->tier, table_entry->physical_slot);
+  return id.value_or(kInvalidBlockId);
+}
+
+bool BlockManager::attach_block(SeqId seq, LayerId layer, LogicalBlockId logical_block,
+                                PhysicalBlockHandle physical) {
+  if (seq == kInvalidSeqId || physical >= impl_->blocks.size()) return false;
+  Impl::PhysicalBlock& block = impl_->blocks[physical];
+  if (block.refcount == 0 || block.tier == BlockTier::None) return false;
+
+  BlockTable& table = impl_->tables[seq][layer];
+  table.layer = layer;
+  if (logical_block >= table.entries.size()) table.entries.resize(logical_block + 1);
+  BlockTableEntry& table_entry = table.entries[logical_block];
+  if (table_entry.allocated()) return false;
+
+  table_entry.logical_block = logical_block;
+  ++block.refcount;
+  block.refs.push_back(Impl::BlockRef{seq, layer, logical_block});
+  block.last_use = impl_->clock++;
+  impl_->update_refs(physical);
+  return true;
+}
+
+bool BlockManager::retain_block(PhysicalBlockHandle physical) {
+  if (physical >= impl_->blocks.size()) return false;
+  Impl::PhysicalBlock& block = impl_->blocks[physical];
+  if (block.refcount == 0 || block.tier == BlockTier::None) return false;
+  ++block.refcount;
+  block.refs.push_back(Impl::BlockRef{kInvalidSeqId, kInvalidLayerId, kInvalidLogicalBlock});
+  return true;
+}
+
+bool BlockManager::release_block(PhysicalBlockHandle physical) {
+  if (physical >= impl_->blocks.size()) return false;
+  Impl::PhysicalBlock& block = impl_->blocks[physical];
+  const auto it = std::find_if(block.refs.begin(), block.refs.end(),
+                               [](const Impl::BlockRef& ref) {
+                                 return ref.seq == kInvalidSeqId;
+                               });
+  if (it == block.refs.end()) return false;
+  block.refs.erase(it);
+  --block.refcount;
+  if (block.refcount == 0) {
+    impl_->release_physical(physical);
+  } else {
+    impl_->update_refs(physical);
+  }
+  return true;
 }
 
 bool BlockManager::promote(SeqId seq, LayerId layer, LogicalBlockId logical_block) {
@@ -326,7 +389,10 @@ void BlockManager::free_seq(SeqId seq) {
                                   ref.logical == table_entry.logical_block;
                          }),
           block.refs.end());
-      if (block.refcount == 0) impl_->release_physical(*id);
+      if (block.refcount == 0)
+        impl_->release_physical(*id);
+      else
+        impl_->update_refs(*id);
     }
   }
   impl_->tables.erase(it);

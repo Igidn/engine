@@ -69,7 +69,8 @@ add_library(engine_kv STATIC
     src/kv/ram_backend.cpp
     src/kv/file_backend.cpp
     src/kv/block_manager.cpp
-    src/kv/paged_kv_accessor.cpp)
+    src/kv/paged_kv_accessor.cpp
+    src/kv/prefix_cache.cpp)
 add_library(engine::kv ALIAS engine_kv)
 target_include_directories(engine_kv PUBLIC src)
 target_link_libraries(engine_kv PUBLIC engine_config)
@@ -174,6 +175,10 @@ if(BUILD_TESTING)
     add_executable(paged_kv_accessor_test tests/kv/test_paged_kv_accessor.cpp)
     target_link_libraries(paged_kv_accessor_test PRIVATE engine_kv)
     add_test(NAME paged_kv_accessor_test COMMAND paged_kv_accessor_test)
+
+    add_executable(prefix_cache_test tests/kv/test_prefix_cache.cpp)
+    target_link_libraries(prefix_cache_test PRIVATE engine_kv)
+    add_test(NAME prefix_cache_test COMMAND prefix_cache_test)
 
     add_executable(gguf_loader_test tests/gguf/test_gguf_loader.cpp)
     target_link_libraries(gguf_loader_test PRIVATE engine_gguf)

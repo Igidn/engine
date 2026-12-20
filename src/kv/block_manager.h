@@ -51,7 +51,21 @@ class BlockManager {
   std::span<BlockTableEntry> block_table(SeqId seq, LayerId layer);
   std::span<const BlockTableEntry> block_table(SeqId seq, LayerId layer) const;
 
+  BlockTableEntry* find(SeqId seq, LayerId layer, LogicalBlockId logical_block);
   const BlockTableEntry* find(SeqId seq, LayerId layer, LogicalBlockId logical_block) const;
+
+  // Opaque handle to a refcounted physical block, for sharing (prefix cache).
+  using PhysicalBlockHandle = BlockId;
+
+  PhysicalBlockHandle physical_block(SeqId seq, LayerId layer,
+                                     LogicalBlockId logical_block) const;
+  // Adds a fresh entry (seq, layer, logical) referencing `physical`, taking a
+  // reference. False when the block is gone or the entry already exists.
+  bool attach_block(SeqId seq, LayerId layer, LogicalBlockId logical_block,
+                    PhysicalBlockHandle physical);
+  // Holds/releases a reference that is not tied to any sequence entry.
+  bool retain_block(PhysicalBlockHandle physical);
+  bool release_block(PhysicalBlockHandle physical);
 
   // Pins the physical blocks covering the selection's indexer blocks (and the
   // partial block), promoting host-resident ones first. Returns true when
