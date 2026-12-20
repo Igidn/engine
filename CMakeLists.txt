@@ -114,6 +114,15 @@ target_compile_options(engine_tokenizer PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 
+# Continuous-batching scheduler.
+add_library(engine_scheduler STATIC
+    src/scheduler/scheduler.cpp)
+add_library(engine::scheduler ALIAS engine_scheduler)
+target_include_directories(engine_scheduler PUBLIC src)
+target_compile_options(engine_scheduler PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 # Executor: layer dispatch and contiguous KV accessor.
 add_library(engine_executor STATIC
     src/executor/executor.cpp
@@ -212,4 +221,8 @@ if(BUILD_TESTING)
     add_executable(executor_test tests/executor/test_executor.cpp)
     target_link_libraries(executor_test PRIVATE engine_executor)
     add_test(NAME executor_test COMMAND executor_test)
+
+    add_executable(scheduler_test tests/scheduler/test_scheduler.cpp)
+    target_link_libraries(scheduler_test PRIVATE engine_scheduler)
+    add_test(NAME scheduler_test COMMAND scheduler_test)
 endif()
