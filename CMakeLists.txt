@@ -64,9 +64,35 @@ add_library(httplib::httplib ALIAS httplib)
 target_include_directories(httplib INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cpp-httplib)
 target_compile_features(httplib INTERFACE cxx_std_20)
 
+# KV tier: block-store interface, pinned-RAM backend, staged gather kernel.
+add_library(engine_kv STATIC
+    src/kv/ram_backend.cpp)
+add_library(engine::kv ALIAS engine_kv)
+target_include_directories(engine_kv PUBLIC src)
+target_link_libraries(engine_kv PUBLIC engine_config)
+target_compile_options(engine_kv PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+if(CUDAToolkit_FOUND)
+    target_sources(engine_kv PRIVATE src/kernels/staged_fetch.cu)
+    target_compile_definitions(engine_kv PUBLIC ENGINE_HAS_CUDA=1)
+    target_link_libraries(engine_kv PUBLIC CUDA::cudart)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine_config_test tests/config/test_engine_config.cpp)
     target_link_libraries(engine_config_test PRIVATE engine_config)
     add_test(NAME engine_config_test COMMAND engine_config_test)
+
+    add_executable(ram_backend_test tests/kv/test_ram_backend.cpp)
+    target_link_libraries(ram_backend_test PRIVATE engine_kv)
+    add_test(NAME ram_backend_test COMMAND ram_backend_test)
+
+    if(CUDAToolkit_FOUND)
+        add_executable(staged_fetch_test tests/kv/test_staged_fetch.cu)
+        target_link_libraries(staged_fetch_test PRIVATE engine_kv CUDA::cudart)
+        add_test(NAME staged_fetch_test COMMAND staged_fetch_test)
+        set_tests_properties(staged_fetch_test PROPERTIES LABELS gpu)
+    endif()
 endif()
