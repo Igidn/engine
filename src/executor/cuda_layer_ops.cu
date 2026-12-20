@@ -251,8 +251,10 @@ __global__ void gdn_delta_kernel(const float* q, const float* k, const float* v,
                                 float* out, int key_heads, int value_heads,
                                 int dk, int dv) {
   const int head = blockIdx.x;
-  const int group = value_heads / key_heads;
-  const int key_head = head / group;
+  // ggml's gated delta op pairs value head h with q/k head h % H_k (see
+  // ggml_compute_forward_gated_delta_net: iq1 = iv1 % neq1), not the
+  // contiguous h / group grouping.
+  const int key_head = head % key_heads;
   float* matrix = state + static_cast<std::int64_t>(head) * dk * dv;
   const float* kh = k + static_cast<std::int64_t>(key_head) * dk;
   const float* qh = q + static_cast<std::int64_t>(key_head) * dk;
