@@ -67,7 +67,8 @@ target_compile_features(httplib INTERFACE cxx_std_20)
 # KV tier: block-store interface, pinned-RAM backend, staged gather kernel.
 add_library(engine_kv STATIC
     src/kv/ram_backend.cpp
-    src/kv/file_backend.cpp)
+    src/kv/file_backend.cpp
+    src/kv/block_manager.cpp)
 add_library(engine::kv ALIAS engine_kv)
 target_include_directories(engine_kv PUBLIC src)
 target_link_libraries(engine_kv PUBLIC engine_config)
@@ -143,6 +144,10 @@ if(BUILD_TESTING)
     add_executable(file_backend_test tests/kv/test_file_backend.cpp)
     target_link_libraries(file_backend_test PRIVATE engine_kv)
     add_test(NAME file_backend_test COMMAND file_backend_test)
+
+    add_executable(block_manager_test tests/kv/test_block_manager.cpp)
+    target_link_libraries(block_manager_test PRIVATE engine_kv)
+    add_test(NAME block_manager_test COMMAND block_manager_test)
 
     add_executable(gguf_loader_test tests/gguf/test_gguf_loader.cpp)
     target_link_libraries(gguf_loader_test PRIVATE engine_gguf)
