@@ -764,8 +764,6 @@ void CudaLayerOps::embed(TokenId token, float* out) {
 
 void CudaLayerOps::seed_residual(std::span<const TokenId> tokens) {
   ensure_residual(static_cast<std::uint32_t>(tokens.size()));
-  if (!tokens.empty())
-    dump("embed", residual_ + (tokens.size() - 1) * plan_.hc_dim, plan_.hidden_dim);
   for (std::size_t t = 0; t < tokens.size(); ++t) {
     embed(tokens[t], mixed_);
     broadcast_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads,
@@ -773,6 +771,8 @@ void CudaLayerOps::seed_residual(std::span<const TokenId> tokens) {
         residual_ + t * plan_.hc_dim, mixed_, static_cast<int>(plan_.hidden_dim),
         static_cast<int>(plan_.hc));
   }
+  if (!tokens.empty())
+    dump("embed", residual_ + (tokens.size() - 1) * plan_.hc_dim, plan_.hidden_dim);
 }
 
 void CudaLayerOps::append_kv(LayerId layer, Sequence& seq, const float* k,
@@ -887,6 +887,10 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
               ple_conv_host_.data(), plan_.hc_dim * sizeof(float));
   CUDA_CHECK(cudaMemcpyAsync(ple_conv_, conv_out.data(), plan_.hc_dim * sizeof(float),
                              cudaMemcpyHostToDevice, stream_));
+  // the reference applies silu to the convolution output before the residual add
+  silu_scale_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads,
+                      kThreads, 0, stream_>>>(ple_conv_, ple_conv_, 1.0f,
+                                             static_cast<int>(plan_.hc_dim));
 
   add_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
                stream_>>>(residual, ple_gated_, static_cast<int>(plan_.hc_dim));
