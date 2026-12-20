@@ -853,10 +853,12 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
       static_cast<int>(plan_.hc));
   dump("ple_embd", ple_emb_, static_cast<std::size_t>(plan_.ple_head_dim) * plan_.ple_heads);
   dump("ple_gated_value-" + std::to_string(plan_.ple_layer), ple_gated_, plan_.hc_dim);
+  // the normalized value feeds only the convolution; the residual gets the
+  // pre-norm gated value (see the reference graph)
   grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
-      ple_gated_, ple_gated_, reinterpret_cast<const float*>(device_weight(ple.norm_conv.tensor)),
+      ple_conv_, ple_gated_, reinterpret_cast<const float*>(device_weight(ple.norm_conv.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
-  CUDA_CHECK(cudaMemcpy(ple_conv_host_.data(), ple_gated_, plan_.hc_dim * sizeof(float),
+  CUDA_CHECK(cudaMemcpy(ple_conv_host_.data(), ple_conv_, plan_.hc_dim * sizeof(float),
                         cudaMemcpyDeviceToHost));
 
   // Dilated causal convolution over the hc-wide stream: the history lives on
