@@ -137,27 +137,9 @@ __global__ void add_kernel(float* x, const float* y, int n) {
   if (i < n) x[i] += y[i];
 }
 
-__global__ void add_scaled_kernel(float* x, const float* y, float scale, int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) x[i] += scale * y[i];
-}
-
 __global__ void mul_kernel(float* x, const float* y, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) x[i] *= y[i];
-}
-
-__global__ void silu_mul_kernel(float* gate, const float* up, int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  const float value = gate[i];
-  gate[i] = value / (1.0f + expf(-value)) * up[i];
-}
-
-__global__ void sigmoid_scale_kernel(float* data, const float* scalar, int n) {
-  const float weight = 1.0f / (1.0f + expf(-scalar[0]));
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) data[i] *= weight;
 }
 
 __global__ void split_q_gate_kernel(const float* source, float* q, float* gate,
@@ -371,6 +353,152 @@ __global__ void moe_router_kernel(const float* logits, int n_experts, int top_k,
   for (int slot = 0; slot < top_k; ++slot) scales[slot] /= selected;
 }
 
+// One quantized weight row dotted with x, reduced across the block. Same
+// arithmetic order as the GEMV kernel in quant_gemv.cu; the scratch lives in
+// the caller so several rows can run back to back in one block.
+template <typename Block>
+__device__ float row_dot(const Block* row_weights, const float* x, int cols,
+                         float* scratch) {
+  constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  float sum = 0.0f;
+  for (int element = threadIdx.x; element < cols; element += blockDim.x)
+    sum += x[element] * block_element(row_weights[element / kElements], element % kElements);
+  scratch[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (threadIdx.x < stride) scratch[threadIdx.x] += scratch[threadIdx.x + stride];
+    __syncthreads();
+  }
+  const float result = scratch[0];
+  __syncthreads();
+  return result;
+}
+
+// Fused gate/up/silu for a stack of experts, one block per (slot, row):
+// act[slot][row] = silu(W_gate[e] x)[row] * (W_up[e] x)[row]. Expert ids are
+// read on the device, so the routing round trip never leaves the GPU. With
+// ids == nullptr the stack is a single dense expert (slot 0).
+template <typename Block>
+__global__ void moe_gate_up_kernel(const Block* gate, const Block* up,
+                                   const float* x, const std::uint32_t* ids,
+                                   float* act, int rows, int cols) {
+  __shared__ float scratch[kThreads];
+  const int slot = blockIdx.x / rows;
+  const int row = blockIdx.x % rows;
+  const int blocks_per_row = cols / static_cast<int>(BlockTraits<Block>::kElements);
+  const std::int64_t expert_base =
+      (ids != nullptr ? static_cast<std::int64_t>(ids[slot]) : 0) * rows * blocks_per_row;
+  const Block* gate_row = gate + expert_base + static_cast<std::int64_t>(row) * blocks_per_row;
+  const Block* up_row = up + expert_base + static_cast<std::int64_t>(row) * blocks_per_row;
+  const float g = row_dot(gate_row, x, cols, scratch);
+  const float u = row_dot(up_row, x, cols, scratch);
+  if (threadIdx.x == 0)
+    act[static_cast<std::int64_t>(slot) * rows + row] = (g / (1.0f + expf(-g))) * u;
+}
+
+// Down projection of every routed expert into per-slot buffers; the caller
+// reduces them in slot order. Same conventions as moe_gate_up_kernel.
+template <typename Block>
+__global__ void moe_down_kernel(const Block* weights, const float* act,
+                                const std::uint32_t* ids, float* out,
+                                int rows, int cols) {
+  __shared__ float scratch[kThreads];
+  const int slot = blockIdx.x / rows;
+  const int row = blockIdx.x % rows;
+  const int blocks_per_row = cols / static_cast<int>(BlockTraits<Block>::kElements);
+  const std::int64_t expert_base =
+      (ids != nullptr ? static_cast<std::int64_t>(ids[slot]) : 0) * rows * blocks_per_row;
+  const Block* weight_row =
+      weights + expert_base + static_cast<std::int64_t>(row) * blocks_per_row;
+  const float value = row_dot(weight_row, act + static_cast<std::int64_t>(slot) * cols,
+                              cols, scratch);
+  if (threadIdx.x == 0) out[static_cast<std::int64_t>(slot) * rows + row] = value;
+}
+
+// Combines the routed expert outputs (fixed slot order, deterministic) and the
+// gated shared expert into the MoE output.
+__global__ void moe_reduce_kernel(float* out, const float* down, const float* scales,
+                                  const float* shared_out, const float* shared_scale,
+                                  int hidden, int top_k) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  float acc = 0.0f;
+  for (int slot = 0; slot < top_k; ++slot)
+    acc += scales[slot] * down[static_cast<std::int64_t>(slot) * hidden + i];
+  const float gate = 1.0f / (1.0f + expf(-shared_scale[0]));
+  out[i] = acc + shared_out[i] * gate;
+}
+
+template <typename Block>
+void launch_gate_up(const std::uint8_t* gate, const std::uint8_t* up, const float* x,
+                    const std::uint32_t* ids, float* act, int ff, int hidden,
+                    int slots, cudaStream_t stream) {
+  moe_gate_up_kernel<Block><<<slots * ff, kThreads, 0, stream>>>(
+      reinterpret_cast<const Block*>(gate), reinterpret_cast<const Block*>(up), x, ids,
+      act, ff, hidden);
+}
+
+template <typename Block>
+void launch_down(const std::uint8_t* down, const float* act, const std::uint32_t* ids,
+                 float* out, int ff, int hidden, int slots, cudaStream_t stream) {
+  moe_down_kernel<Block><<<slots * hidden, kThreads, 0, stream>>>(
+      reinterpret_cast<const Block*>(down), act, ids, out, hidden, ff);
+}
+
+// Dispatches the routed-expert batch (or one dense expert when ids is null).
+// gate and up must share a quant type (the fused kernel reads both); down is
+// dispatched independently because Ora mixes types across the expert stacks.
+void launch_moe_stack(GgufType gate_type, GgufType up_type, GgufType down_type,
+                      const std::uint8_t* gate, const std::uint8_t* up,
+                      const std::uint8_t* down, const float* x,
+                      const std::uint32_t* ids, float* act, float* down_out,
+                      int ff, int hidden, int slots, cudaStream_t stream) {
+  if (gate_type != up_type)
+    throw std::invalid_argument("cuda backend: gate/up expert types differ");
+  switch (gate_type) {
+    case GgufType::Q4_0: launch_gate_up<BlockQ4_0>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::Q4_1: launch_gate_up<BlockQ4_1>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::Q5_0: launch_gate_up<BlockQ5_0>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::Q5_1: launch_gate_up<BlockQ5_1>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::Q8_0: launch_gate_up<BlockQ8_0>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::IQ4_NL: launch_gate_up<BlockIQ4Nl>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::Q4_K: launch_gate_up<BlockQ4K>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::Q5_K: launch_gate_up<BlockQ5K>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::Q6_K: launch_gate_up<BlockQ6K>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::IQ2_XXS: launch_gate_up<BlockIQ2Xxs>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::IQ2_XS: launch_gate_up<BlockIQ2Xs>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::IQ2_S: launch_gate_up<BlockIQ2S>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::IQ3_S: launch_gate_up<BlockIQ3S>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::IQ4_XS: launch_gate_up<BlockIQ4Xs>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::BF16: launch_gate_up<BlockBF16>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    case GgufType::F32: launch_gate_up<BlockF32>(gate, up, x, ids, act, ff, hidden, slots, stream); break;
+    default:
+      throw std::invalid_argument("cuda backend: unsupported MoE gate/up type " +
+                                  std::string(to_string(gate_type)));
+  }
+  switch (down_type) {
+    case GgufType::Q4_0: launch_down<BlockQ4_0>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::Q4_1: launch_down<BlockQ4_1>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::Q5_0: launch_down<BlockQ5_0>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::Q5_1: launch_down<BlockQ5_1>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::Q8_0: launch_down<BlockQ8_0>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::IQ4_NL: launch_down<BlockIQ4Nl>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::Q4_K: launch_down<BlockQ4K>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::Q5_K: launch_down<BlockQ5K>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::Q6_K: launch_down<BlockQ6K>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::IQ2_XXS: launch_down<BlockIQ2Xxs>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::IQ2_XS: launch_down<BlockIQ2Xs>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::IQ2_S: launch_down<BlockIQ2S>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::IQ3_S: launch_down<BlockIQ3S>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::IQ4_XS: launch_down<BlockIQ4Xs>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::BF16: launch_down<BlockBF16>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    case GgufType::F32: launch_down<BlockF32>(down, act, ids, down_out, ff, hidden, slots, stream); return;
+    default:
+      throw std::invalid_argument("cuda backend: unsupported MoE down type " +
+                                  std::string(to_string(down_type)));
+  }
+}
+
 template <typename Block>
 __global__ void dequantize_row_kernel(const Block* blocks, float* out, int elements) {
   constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
@@ -474,6 +602,7 @@ class CudaLayerOps final : public LayerOps {
     if (scratch_ != nullptr) cudaFree(scratch_);
     if (residual_ != nullptr) cudaFree(residual_);
     if (scores_ != nullptr) cudaFree(scores_);
+    if (block_table_device_ != nullptr) cudaFree(block_table_device_);
     for (std::uint8_t* allocation : weight_allocations_) cudaFree(allocation);
   }
 
@@ -543,12 +672,10 @@ class CudaLayerOps final : public LayerOps {
   float* router_ = nullptr;     // n_experts
   std::uint32_t* expert_ids_ = nullptr;
   float* expert_scales_ = nullptr;
-  float* expert_gate_ = nullptr;
-  float* expert_up_ = nullptr;
-  float* expert_down_ = nullptr;
+  float* expert_gate_ = nullptr;  // top_k * expert_ff activations
+  float* expert_down_ = nullptr;  // top_k * hidden expert outputs
   float* moe_out_ = nullptr;
   float* shared_gate_ = nullptr;
-  float* shared_up_ = nullptr;
   float* shared_out_ = nullptr;
   float* shared_scale_ = nullptr;  // 1
 
@@ -565,6 +692,8 @@ class CudaLayerOps final : public LayerOps {
   std::map<SeqId, std::vector<TokenId>> ple_recent_;
   float* scores_ = nullptr;      // indexer/bookkeeping scratch
   std::uint32_t scores_capacity_ = 0;
+  BlockTableEntry* block_table_device_ = nullptr;  // paged-attention table staging
+  std::uint32_t block_table_capacity_ = 0;
   std::uint32_t tokens_in_step_ = 1;
 
   std::vector<std::uint32_t> host_ids_;
@@ -683,12 +812,10 @@ void CudaLayerOps::allocate_scratch() {
   router_ = carve(plan_.n_experts);
   expert_ids_ = reinterpret_cast<std::uint32_t*>(carve(plan_.top_k));
   expert_scales_ = carve(plan_.top_k);
-  expert_gate_ = carve(plan_.expert_ff);
-  expert_up_ = carve(plan_.expert_ff);
-  expert_down_ = carve(hidden);
+  expert_gate_ = carve(static_cast<std::uint64_t>(plan_.top_k) * plan_.expert_ff);
+  expert_down_ = carve(static_cast<std::uint64_t>(plan_.top_k) * hidden);
   moe_out_ = carve(hidden);
   shared_gate_ = carve(plan_.shared_ff);
-  shared_up_ = carve(plan_.shared_ff);
   shared_out_ = carve(hidden);
   shared_scale_ = carve(1);
   logits_ = carve(plan_.vocab_size);
@@ -699,8 +826,6 @@ void CudaLayerOps::allocate_scratch() {
   ple_gated_ = carve(hc_dim);
   ple_conv_ = carve(hc_dim);
 
-  host_ids_.resize(plan_.top_k);
-  host_scales_.resize(plan_.top_k);
   ple_emb_host_.assign(static_cast<std::size_t>(plan_.ple_head_dim) * plan_.ple_heads, 0.0f);
   ple_conv_host_.assign(hc_dim, 0.0f);
   ensure_residual(1);
@@ -1007,7 +1132,6 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
       dump("linear_attn_out-" + std::to_string(ctx.layer), block_out_, plan_.hidden_dim);
     hc_combine(residual, block_out_, inject_);
   }
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
@@ -1070,8 +1194,15 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     const std::uint32_t seq_len = position + 1;
     const IndexerSelection selection = dense_selection(ctx.layer, seq_len);
     const std::span<BlockTableEntry> table = blocks_.block_table(ctx.seq.id, ctx.layer);
-    paged_sparse_attn(q_, table.data(), static_cast<std::uint32_t>(table.size()),
-                      selection, reinterpret_cast<const float*>(layout_.gpu_pool),
+    if (table.size() > block_table_capacity_) {
+      if (block_table_device_ != nullptr) cudaFree(block_table_device_);
+      block_table_capacity_ = static_cast<std::uint32_t>(table.size());
+      CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&block_table_device_),
+                            block_table_capacity_ * sizeof(BlockTableEntry)));
+    }
+    paged_sparse_attn(q_, table.data(), block_table_device_,
+                      static_cast<std::uint32_t>(table.size()), selection,
+                      reinterpret_cast<const float*>(layout_.gpu_pool),
                       reinterpret_cast<const float*>(layout_.host_pool),
                       layout_.gpu_block_bytes, seq_len, plan_.q_heads, plan_.kv_heads,
                       plan_.head_dim, attn_out_, stream_);
@@ -1090,7 +1221,6 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     hc_combine(residual, block_out_, inject_);
     selections.push_back(selection);
   }
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
   return selections;
 }
 
@@ -1099,57 +1229,29 @@ void CudaLayerOps::run_moe(const CudaMoePlan& moe, const float* x) {
   moe_router_kernel<<<1, 1, plan_.n_experts * sizeof(float), stream_>>>(
       router_, static_cast<int>(plan_.n_experts), static_cast<int>(plan_.top_k),
       expert_ids_, expert_scales_);
-  CUDA_CHECK(cudaMemcpyAsync(host_ids_.data(), expert_ids_,
-                             plan_.top_k * sizeof(std::uint32_t),
-                             cudaMemcpyDeviceToHost, stream_));
-  CUDA_CHECK(cudaMemcpyAsync(host_scales_.data(), expert_scales_,
-                             plan_.top_k * sizeof(float), cudaMemcpyDeviceToHost,
-                             stream_));
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
 
-  CUDA_CHECK(cudaMemsetAsync(moe_out_, 0, plan_.hidden_dim * sizeof(float), stream_));
-  for (std::uint32_t slot = 0; slot < plan_.top_k; ++slot) {
-    const std::uint32_t expert = host_ids_[slot];
-    const auto gate_offset = static_cast<std::uint64_t>(expert) *
-                             quantized_row_bytes(moe.gate_exps.tensor->quant_type,
-                                                 moe.gate_exps.cols) *
-                             moe.gate_exps.rows;
-    const auto up_offset = static_cast<std::uint64_t>(expert) *
-                           quantized_row_bytes(moe.up_exps.tensor->quant_type,
-                                               moe.up_exps.cols) *
-                           moe.up_exps.rows;
-    const auto down_offset = static_cast<std::uint64_t>(expert) *
-                             quantized_row_bytes(moe.down_exps.tensor->quant_type,
-                                                 moe.down_exps.cols) *
-                             moe.down_exps.rows;
+  // Routed experts: fused gate/up/silu + down per slot, ids kept on the device.
+  launch_moe_stack(moe.gate_exps.tensor->quant_type, moe.up_exps.tensor->quant_type,
+                   moe.down_exps.tensor->quant_type, device_weight(moe.gate_exps.tensor),
+                   device_weight(moe.up_exps.tensor), device_weight(moe.down_exps.tensor),
+                   x, expert_ids_, expert_gate_, expert_down_,
+                   static_cast<int>(plan_.expert_ff), static_cast<int>(plan_.hidden_dim),
+                   static_cast<int>(plan_.top_k), stream_);
 
-    launch_matvec(moe.gate_exps.tensor->quant_type,
-                  device_weight(moe.gate_exps.tensor) + gate_offset, x, expert_gate_,
-                  moe.gate_exps.rows, moe.gate_exps.cols, stream_);
-    launch_matvec(moe.up_exps.tensor->quant_type,
-                  device_weight(moe.up_exps.tensor) + up_offset, x, expert_up_,
-                  moe.up_exps.rows, moe.up_exps.cols, stream_);
-    silu_mul_kernel<<<(static_cast<int>(plan_.expert_ff) + kThreads - 1) / kThreads,
-                      kThreads, 0, stream_>>>(expert_gate_, expert_up_,
-                                              static_cast<int>(plan_.expert_ff));
-    launch_matvec(moe.down_exps.tensor->quant_type,
-                  device_weight(moe.down_exps.tensor) + down_offset, expert_gate_, expert_down_,
-                  moe.down_exps.rows, moe.down_exps.cols, stream_);
-    add_scaled_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads,
-                        kThreads, 0, stream_>>>(moe_out_, expert_down_, host_scales_[slot],
-                                               static_cast<int>(plan_.hidden_dim));
-  }
-
-  matvec(moe.gate_shared, x, shared_gate_);
-  matvec(moe.up_shared, x, shared_up_);
-  silu_mul_kernel<<<(static_cast<int>(plan_.shared_ff) + kThreads - 1) / kThreads,
-                    kThreads, 0, stream_>>>(shared_gate_, shared_up_,
-                                            static_cast<int>(plan_.shared_ff));
-  matvec(moe.down_shared, shared_gate_, shared_out_);
+  // Shared expert: the same batched kernels with one dense slot.
+  launch_moe_stack(moe.gate_shared.tensor->quant_type, moe.up_shared.tensor->quant_type,
+                   moe.down_shared.tensor->quant_type,
+                   device_weight(moe.gate_shared.tensor),
+                   device_weight(moe.up_shared.tensor),
+                   device_weight(moe.down_shared.tensor), x, nullptr, shared_gate_,
+                   shared_out_, static_cast<int>(plan_.shared_ff),
+                   static_cast<int>(plan_.hidden_dim), 1, stream_);
   matvec(moe.router_shared, x, shared_scale_);
-  sigmoid_scale_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads,
-                         kThreads, 0, stream_>>>(shared_out_, shared_scale_,
-                                                static_cast<int>(plan_.hidden_dim));
+
+  moe_reduce_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads,
+                      kThreads, 0, stream_>>>(
+      moe_out_, expert_down_, expert_scales_, shared_out_, shared_scale_,
+      static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.top_k));
 }
 
 void CudaLayerOps::moe(LayerContext& ctx) {
@@ -1170,19 +1272,17 @@ void CudaLayerOps::moe(LayerContext& ctx) {
       const std::string il = std::to_string(ctx.layer);
       dump("ffn_moe_logits-" + il, router_, plan_.n_experts);
       dump("ffn_moe_weights-" + il, expert_scales_, plan_.top_k);
-      dump("ffn_moe_out-" + il, moe_out_, plan_.hidden_dim);
+      // moe_out_ is already the routed sum plus the gated shared expert.
+      dump("ffn_moe_plus_shexp-" + il, moe_out_, plan_.hidden_dim);
       dump("ffn_shexp-" + il, shared_out_, plan_.hidden_dim);
       dump("shared_expert_gate-" + il, shared_scale_, 1);
     }
-    add_kernel<<<(static_cast<int>(plan_.hidden_dim) + kThreads - 1) / kThreads, kThreads,
-                 0, stream_>>>(moe_out_, shared_out_, static_cast<int>(plan_.hidden_dim));
     if (t + 1 == ctx.tokens.size())
       dump("ffn_out-" + std::to_string(ctx.layer), moe_out_, plan_.hidden_dim);
     hc_combine(residual, moe_out_, inject_);
     if (t + 1 == ctx.tokens.size())
       dump("l_last-" + std::to_string(ctx.layer), residual, plan_.hc_dim);
   }
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
 void CudaLayerOps::lm_head(Sequence& seq, TokenId last_token,
