@@ -112,6 +112,17 @@ target_compile_options(engine_tokenizer PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 
+# Executor: layer dispatch and contiguous KV accessor.
+add_library(engine_executor STATIC
+    src/executor/executor.cpp
+    src/executor/layers.cpp
+    src/executor/forward.cpp)
+add_library(engine::executor ALIAS engine_executor)
+target_include_directories(engine_executor PUBLIC src)
+target_compile_options(engine_executor PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 # Sparse n-gram table reader (mmap, hashed row lookup, readahead pretouch).
 add_library(engine_ngram STATIC
     src/ngram/ngram_service.cpp)
@@ -187,4 +198,8 @@ if(BUILD_TESTING)
     add_executable(sparse_attention_test tests/kernels/test_sparse_attention.cpp)
     target_include_directories(sparse_attention_test PRIVATE src)
     add_test(NAME sparse_attention_test COMMAND sparse_attention_test)
+
+    add_executable(executor_test tests/executor/test_executor.cpp)
+    target_link_libraries(executor_test PRIVATE engine_executor)
+    add_test(NAME executor_test COMMAND executor_test)
 endif()
