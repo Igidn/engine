@@ -962,12 +962,26 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
     l2norm_heads_kernel<<<key_heads, 128, 0, stream_>>>(k_conv, key_heads, dk,
                                                        plan_.rms_epsilon);
 
+    if (t + 1 == ctx.tokens.size()) {
+      const std::string il = std::to_string(ctx.layer);
+      dump("beta_alpha-" + il, lo_inject_, 2 * plan_.value_heads);
+      dump("beta_sigmoid-" + il, gdn_beta_, plan_.value_heads);
+      dump("gate-" + il, gdn_gate_, plan_.value_heads);
+      dump("conv_output_silu-" + il, conv_, plan_.conv_channels);
+      dump("q_conv_predelta-" + il, q_conv, plan_.key_dim());
+      dump("k_conv_predelta-" + il, k_conv, plan_.key_dim());
+      dump("v_conv_predelta-" + il, v_conv, plan_.value_dim());
+    }
     gdn_delta_kernel<<<heads, 128, 0, stream_>>>(q_conv, k_conv, v_conv, gdn_gate_,
                                                 gdn_beta_, recurrent, gdn_out_, key_heads,
                                                 heads, dk, dv);
+    if (t + 1 == ctx.tokens.size())
+      dump("state_predelta-" + std::to_string(ctx.layer), gdn_out_, plan_.value_dim());
     gdn_norm_gate_kernel<<<heads, 128, 0, stream_>>>(
         gdn_out_, z_, reinterpret_cast<const float*>(device_weight(layer.gdn.norm.tensor)), dv,
         plan_.rms_epsilon);
+    if (t + 1 == ctx.tokens.size())
+      dump("final_output-" + std::to_string(ctx.layer), gdn_out_, plan_.value_dim());
     matvec(layer.gdn.out, gdn_out_, block_out_);
     if (t + 1 == ctx.tokens.size())
       dump("linear_attn_out-" + std::to_string(ctx.layer), block_out_, plan_.hidden_dim);
