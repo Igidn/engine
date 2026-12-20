@@ -1,8 +1,8 @@
 # CI — CUDA 12.8 container, compile-only on GitHub-hosted runners.
 #
-# Design refs: .docs/DESIGN.md (CUDA 12.8 measured baseline on T4; target is
-# now a dedicated always-on V100 server, sm70), .docs/WORK_SPLIT.md Task 1
-# (C++20 + CUDA, CTest).
+# Design refs: .docs/DESIGN.md (CUDA 12.8 baseline; target is a dedicated
+# always-on V100 server, sm70), .docs/WORK_SPLIT.md Task 1 (C++20 + CUDA,
+# CTest).
 #
 # GitHub-hosted runners have no GPU, so this job compiles every CUDA TU and
 # runs CPU tests only. Tests that need a device must be labelled `gpu` in
@@ -10,10 +10,6 @@
 # excluded here (`--label-exclude gpu`) instead of failing/being silently
 # skipped; run those on a self-hosted runner — the dedicated V100 server
 # (`gpu-v100-lab`) can host one.
-#
-# TODO (V100 migration, code follow-up): retarget sm_75 -> sm_70 — update
-# cmake/sm75.cmake (-> cmake/sm70.cmake), the arch assertion below, and the
-# job name. CUDA 12.8 supports sm70; the toolkit stays at 12.8.
 #
 # TODO: the "Check build system" guard below exists only because CMakeLists.txt
 # (Task 1, branch task-1-build-config) is not on main yet. Remove the guard
@@ -38,7 +34,7 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build + test (CUDA 12.8, sm75, compile-only)
+    name: Build + test (CUDA 12.8, sm70, compile-only)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     container:
@@ -80,7 +76,7 @@ jobs:
           nvcc --version | grep -q 'release 12\.8' \
             || { echo "::error::Expected CUDA 12.8 toolkit in container, nvcc reports otherwise"; exit 1; }
 
-      - name: Configure (CMake + Ninja, sm_75)
+      - name: Configure (CMake + Ninja, sm_70)
         if: steps.buildsys.outputs.present == 'true'
         run: |
           cmake -S . -B build -G Ninja \
@@ -88,8 +84,8 @@ jobs:
             -DENGINE_REQUIRE_CUDA=ON \
             -DBUILD_TESTING=ON
           grep -E '^CMAKE_CUDA_ARCHITECTURES' build/CMakeCache.txt
-          grep -Eq '^CMAKE_CUDA_ARCHITECTURES[^=]*=75' build/CMakeCache.txt \
-            || { echo "::error::Expected sm_75 (CMAKE_CUDA_ARCHITECTURES=75) from cmake/sm75.cmake"; exit 1; }
+          grep -Eq '^CMAKE_CUDA_ARCHITECTURES[^=]*=70' build/CMakeCache.txt \
+            || { echo "::error::Expected sm_70 (CMAKE_CUDA_ARCHITECTURES=70) from cmake/sm70.cmake"; exit 1; }
 
       - name: Build
         if: steps.buildsys.outputs.present == 'true'

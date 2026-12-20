@@ -80,12 +80,6 @@ KvDtype parse_kv_dtype(std::string_view text) {
     fail(std::string("invalid kv_dtype '") + std::string(text) + "' (expected q8_0|q4_0)");
 }
 
-Shape parse_shape(std::string_view text) {
-    if (text == "high_ram" || text == "HighRam") return Shape::HighRam;
-    if (text == "standard" || text == "Standard") return Shape::Standard;
-    fail(std::string("invalid shape '") + std::string(text) + "' (expected high_ram|standard)");
-}
-
 void trim(std::string& s) {
     const auto first = s.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) {
@@ -107,15 +101,13 @@ bool apply_kv(EngineConfig& cfg, std::string_view key, std::string_view value) {
     else if (key == "max_logical_ctx") cfg.max_logical_ctx = parse_u64(value, key);
     else if (key == "chunked_prefill_tokens")
         cfg.chunked_prefill_tokens = parse_u32(value, key);
-    else if (key == "shape") cfg.shape = parse_shape(value);
-    else if (key == "idle_timeout_s") cfg.idle_timeout_s = parse_u32(value, key);
     else if (key == "mtp_enabled") cfg.mtp_enabled = parse_bool(value, key);
     else if (key == "api_port") cfg.api_port = parse_u32(value, key);
     else return false;
     return true;
 }
 
-void parse_config_stream_impl(EngineConfig& cfg, std::istream& in, bool& host_explicit) {
+void parse_config_stream_impl(EngineConfig& cfg, std::istream& in) {
     std::string line;
     std::uint64_t lineno = 0;
     while (std::getline(in, line)) {
@@ -131,13 +123,7 @@ void parse_config_stream_impl(EngineConfig& cfg, std::istream& in, bool& host_ex
         trim(value);
         if (!apply_kv(cfg, key, value))
             fail("config line " + std::to_string(lineno) + ": unknown key '" + key + "'");
-        if (key == "host_pool_bytes") host_explicit = true;
     }
-}
-
-std::uint64_t shape_default_host_pool(Shape shape) {
-    return shape == Shape::HighRam ? kHighRamPinnedPoolDefaultBytes
-                                   : kStandardPinnedPoolDefaultBytes;
 }
 
 // Every public load path (argv and file) must enforce the same hard caps.
@@ -168,29 +154,17 @@ std::string_view to_string(KvDtype dtype) {
     return "unknown";
 }
 
-std::string_view to_string(Shape shape) {
-    switch (shape) {
-        case Shape::HighRam: return "high_ram";
-        case Shape::Standard: return "standard";
-    }
-    return "unknown";
-}
-
 std::vector<std::string> validate_config(const EngineConfig& cfg) {
     std::vector<std::string> errors;
     if (cfg.api_port == 0 || cfg.api_port > 65535)
         errors.push_back("api_port must be in 1..65535");
     if (cfg.chunked_prefill_tokens < 512 || cfg.chunked_prefill_tokens > 2048)
-        errors.push_back("chunked_prefill_tokens must be in 512..2048 (DESIGN 4.4)");
+        errors.push_back("chunked_prefill_tokens must be in 512..2048");
     if (cfg.gpu_pool_tokens == 0) errors.push_back("gpu_pool_tokens must be > 0");
 
-    const std::uint64_t host_max = cfg.shape == Shape::HighRam
-                                       ? kHighRamPinnedPoolMaxBytes
-                                       : kStandardPinnedPoolMaxBytes;
-    if (cfg.host_pool_bytes > host_max) {
-        errors.push_back(std::string("host_pool_bytes exceeds the ") +
-                         std::string(to_string(cfg.shape)) +
-                         " pinned-pool cap of " + std::to_string(host_max) + " bytes");
+    if (cfg.host_pool_bytes > kPinnedPoolMaxBytes) {
+        errors.push_back("host_pool_bytes exceeds the pinned-pool cap of " +
+                         std::to_string(kPinnedPoolMaxBytes) + " bytes");
     }
 
     const MemoryBudget budget = compute_budget(cfg);
@@ -206,24 +180,20 @@ std::vector<std::string> validate_config(const EngineConfig& cfg) {
 }
 
 void parse_config_stream(EngineConfig& cfg, std::istream& in) {
-    bool ignored = false;
-    parse_config_stream_impl(cfg, in, ignored);
+    parse_config_stream_impl(cfg, in);
 }
 
 EngineConfig load_config_from_file(const std::filesystem::path& path) {
     std::ifstream in(path);
     if (!in) fail("cannot open config file: " + path.string());
     EngineConfig cfg;
-    bool host_explicit = false;
-    parse_config_stream_impl(cfg, in, host_explicit);
-    if (!host_explicit) cfg.host_pool_bytes = shape_default_host_pool(cfg.shape);
+    parse_config_stream_impl(cfg, in);
     throw_if_invalid(cfg);
     return cfg;
 }
 
 EngineConfig load_config(int argc, const char* const argv[]) {
     EngineConfig cfg;
-    bool host_explicit = false;
 
     struct Flag {
         std::string_view token;
@@ -236,8 +206,6 @@ EngineConfig load_config(int argc, const char* const argv[]) {
         {"host-pool-bytes", "host_pool_bytes"},
         {"max-logical-ctx", "max_logical_ctx"},
         {"chunked-prefill-tokens", "chunked_prefill_tokens"},
-        {"shape", "shape"},
-        {"idle-timeout-s", "idle_timeout_s"},
         {"api-port", "api_port"},
     };
 
@@ -260,9 +228,7 @@ EngineConfig load_config(int argc, const char* const argv[]) {
             const std::filesystem::path path{std::string(take_value("config"))};
             std::ifstream in(path);
             if (!in) fail("cannot open config file: " + path.string());
-            bool file_host_explicit = false;
-            parse_config_stream_impl(cfg, in, file_host_explicit);
-            host_explicit = host_explicit || file_host_explicit;
+            parse_config_stream_impl(cfg, in);
         }
     }
 
@@ -298,13 +264,10 @@ EngineConfig load_config(int argc, const char* const argv[]) {
             }
             if (!apply_kv(cfg, flag.key, *value))
                 fail(std::string("internal error: unhandled flag --") + std::string(name));
-            if (flag.key == "host_pool_bytes") host_explicit = true;
             break;
         }
         if (!matched) fail(std::string("unknown flag: --") + std::string(name));
     }
-
-    if (!host_explicit) cfg.host_pool_bytes = shape_default_host_pool(cfg.shape);
 
     throw_if_invalid(cfg);
     return cfg;

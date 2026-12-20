@@ -16,8 +16,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 #
 # CUDA is enabled opportunistically: on the target (dedicated V100 server,
 # Linux+CUDA toolkit) the build is C++20+CUDA for every .cu target added by
-# later tasks — arch is sm70 (V100); cmake/sm75.cmake is retargeted in the
-# V100 code follow-up. On hosts without a toolkit (e.g. macOS dev machines)
+# later tasks — arch is sm70 (V100), set in cmake/sm70.cmake. On hosts
+# without a toolkit (e.g. macOS dev machines)
 # the CPU-only config library and its tests still build; pass
 # -DENGINE_REQUIRE_CUDA=ON to make a missing toolkit a hard error
 # (recommended for production/CI GPU builds).
@@ -37,8 +37,8 @@ if(ENGINE_ENABLE_CUDA)
         enable_language(CUDA)
         set(CMAKE_CUDA_STANDARD 20)
         set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-        include(cmake/sm75.cmake)
-        message(STATUS "engine: CUDA enabled, architectures=${CMAKE_CUDA_ARCHITECTURES} (sm75)")
+        include(cmake/sm70.cmake)
+        message(STATUS "engine: CUDA enabled, architectures=${CMAKE_CUDA_ARCHITECTURES} (sm70)")
     elseif(ENGINE_REQUIRE_CUDA)
         message(FATAL_ERROR "engine: ENGINE_REQUIRE_CUDA=ON but no CUDA toolkit found")
     else()
