@@ -142,6 +142,7 @@ void Scheduler::on_step_done(const EngineStepOutput& output) {
 void Scheduler::finish_request(RequestState& state) {
   state.finished = true;
   remove(running_, state.seq.id);
+  released_.push_back(state.seq.id);
   if (state.admitted) {
     logical_used_ -= std::min(logical_used_, state.logical_reservation);
     state.admitted = false;
@@ -170,6 +171,9 @@ void Scheduler::preempt(SeqId id, PreemptionMode mode) {
   state.context_len = static_cast<std::uint32_t>(state.history.size());
   state.seq.num_tokens = 0;
   state.seq.state = SeqState::Waiting;
+  // The replay starts from scratch, so the old GDN state and KV blocks are
+  // stale; retire them and let the next admission allocate fresh ones.
+  released_.push_back(id);
   if (state.admitted) {
     logical_used_ -= std::min(logical_used_, state.logical_reservation);
     state.admitted = false;
@@ -189,6 +193,21 @@ void Scheduler::cancel(SeqId id) {
     state.admitted = false;
   }
   state.finished = true;
+  released_.push_back(id);
+}
+
+std::vector<SeqId> Scheduler::take_released() {
+  std::vector<SeqId> released(released_.begin(), released_.end());
+  released_.clear();
+  return released;
+}
+
+GdnStateHandle Scheduler::take_gdn_handle(SeqId id) {
+  const auto it = requests_.find(id);
+  if (it == requests_.end()) return GdnStateHandle::invalid();
+  const GdnStateHandle handle = it->second.seq.gdn_handle;
+  it->second.seq.gdn_handle = GdnStateHandle::invalid();
+  return handle;
 }
 
 const Sequence* Scheduler::find(SeqId id) const {

@@ -162,6 +162,33 @@ void test_copy_ops() {
     CHECK(counters.from_host == copies_before_restore + 1);
 }
 
+void test_reuse_lifecycle() {
+    // A long-lived pool must serve many sequential sequences: every handle
+    // returned to the pool makes its slot available again, so a capacity-2
+    // pool runs 100 generations without exhausting.
+    const engine::GdnStateLayout layout =
+        engine::compute_layout(four_gdn_layers(), small_dims());
+    const std::uint64_t stride = layout.state_bytes_per_seq();
+    constexpr std::size_t kCapacity = 2;
+    std::vector<std::uint8_t> arena(kCapacity * stride, 0);
+    engine::GdnStatePool pool(arena.data(), arena.size(), kCapacity, layout);
+
+    std::vector<engine::GdnStateHandle> live;
+    for (int seq = 0; seq < 100; ++seq) {
+        if (live.size() == kCapacity) {
+            CHECK(pool.free(live.front()));
+            CHECK(pool.state_ptr(live.front()) == nullptr);
+            live.erase(live.begin());
+        }
+        const engine::GdnStateHandle handle = pool.alloc(static_cast<engine::SeqId>(seq + 1));
+        CHECK(handle.valid());
+        CHECK(pool.state_ptr(handle) != nullptr);
+        live.push_back(handle);
+    }
+    for (const engine::GdnStateHandle handle : live) CHECK(pool.free(handle));
+    CHECK(pool.in_use() == 0);
+}
+
 void test_invalid_construction() {
     const engine::GdnStateLayout layout =
         engine::compute_layout(four_gdn_layers(), small_dims());
@@ -205,6 +232,7 @@ int main() {
     test_compute_layout();
     test_pool_lifecycle();
     test_copy_ops();
+    test_reuse_lifecycle();
     test_invalid_construction();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";

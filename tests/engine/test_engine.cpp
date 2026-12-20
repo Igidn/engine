@@ -17,6 +17,7 @@
 #include "config/engine_config.h"
 #include "engine/engine.h"
 #include "executor/executor.h"
+#include "state/gdn_state_pool.h"
 
 namespace {
 
@@ -165,6 +166,90 @@ void test_generate_trace() {
     CHECK(threw);
 }
 
+// Layer backend that keeps GDN state in a two-slot pool, like the CUDA
+// backend: the engine must return each sequence's handle to the pool when the
+// sequence retires, or the third generation finds the pool exhausted.
+class StatefulToyLayerOps : public engine::LayerOps {
+public:
+    StatefulToyLayerOps()
+        : arena_(kCapacity * engine::gdn_state_stride(test_layout())),
+          pool_(arena_.data(), arena_.size(), kCapacity, test_layout()) {}
+
+    void gdn_layer(engine::LayerContext& ctx) override {
+        if (!ctx.seq.gdn_handle.valid()) {
+            const engine::GdnStateHandle handle = pool_.alloc(ctx.seq.id);
+            if (!handle.valid()) throw std::runtime_error("GDN state pool exhausted");
+            ctx.seq.gdn_handle = handle;
+        }
+        if (pool_.state_ptr(ctx.seq.gdn_handle) == nullptr)
+            throw std::runtime_error("stale GDN handle");
+    }
+    std::vector<engine::IndexerSelection> qsa_layer(engine::LayerContext& ctx) override {
+        std::vector<engine::IndexerSelection> selections;
+        for (std::size_t token = 0; token < ctx.tokens.size(); ++token) {
+            engine::IndexerSelection selection;
+            selection.layer = ctx.layer;
+            selections.push_back(selection);
+        }
+        return selections;
+    }
+    void moe(engine::LayerContext&) override {}
+    void lm_head(engine::Sequence&, engine::TokenId last,
+                 std::vector<float>& logits) override {
+        logits.assign(8, 0.0f);
+        logits[static_cast<std::size_t>(last) % logits.size()] = 1.0f;
+    }
+    void release_gdn_state(engine::GdnStateHandle handle) override {
+        if (handle.valid() && pool_.free(handle)) ++released_;
+    }
+
+    std::size_t in_use() const { return pool_.in_use(); }
+    int released() const { return released_; }
+
+private:
+    static constexpr std::size_t kCapacity = 2;
+
+    static engine::GdnStateLayout test_layout() {
+        engine::ModelDesc desc;
+        desc.gdn_layers = {0, 1, 2};
+        engine::GdnModelDims dims;
+        dims.num_heads = 2;
+        dims.head_dim_k = 16;
+        dims.head_dim_v = 16;
+        dims.conv_channels = 32;
+        dims.conv_kernel_taps = 4;
+        return engine::compute_layout(desc, dims);
+    }
+
+    std::vector<std::uint8_t> arena_;
+    engine::GdnStatePool pool_;
+    int released_ = 0;
+};
+
+void test_gdn_state_lifecycle() {
+    const test_support::TempDir dir;
+    write_model(dir.path);
+    engine::Engine engine(test_config(dir.path));
+    auto ops = std::make_unique<StatefulToyLayerOps>();
+    StatefulToyLayerOps* raw = ops.get();
+    engine.set_layer_ops(std::move(ops));
+    engine.initialize();
+
+    const std::vector<engine::TokenId> prompt{0, 1};
+    for (int run = 0; run < 6; ++run) {
+        try {
+            const engine::GenerationTrace trace = engine.generate(prompt, 2);
+            CHECK(trace.tokens.size() == 2);
+        } catch (const std::exception& error) {
+            std::cerr << "FAIL generation " << run << ": " << error.what() << "\n";
+            ++failures;
+            break;
+        }
+    }
+    CHECK(raw->released() == 6);
+    CHECK(raw->in_use() == 0);
+}
+
 void test_api_roundtrip() {
     const test_support::TempDir dir;
     write_model(dir.path);
@@ -255,6 +340,7 @@ void test_startup_errors() {
 int main() {
     test_drive_steps();
     test_generate_trace();
+    test_gdn_state_lifecycle();
     test_api_roundtrip();
     test_run_and_stop();
     test_startup_errors();

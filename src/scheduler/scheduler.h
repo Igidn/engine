@@ -54,6 +54,13 @@ class Scheduler {
   // generated tokens stay readable until the scheduler is destroyed.
   void cancel(SeqId seq);
 
+  // Sequence ids retired since the last call (finished, cancelled, or
+  // preempted by recompute): their per-sequence resources (GDN state, KV
+  // blocks) must be returned to their pools exactly once.
+  std::vector<SeqId> take_released();
+  // Returns and clears the GDN handle a retired sequence holds.
+  GdnStateHandle take_gdn_handle(SeqId seq);
+
   std::size_t waiting_count() const { return waiting_.size(); }
   std::size_t running_count() const { return running_.size(); }
   std::size_t swapped_count() const { return swapped_.size(); }
@@ -96,6 +103,7 @@ class Scheduler {
   std::deque<SeqId> waiting_;
   std::deque<SeqId> running_;
   std::deque<SeqId> swapped_;
+  std::deque<SeqId> released_;
   std::vector<StepRecord> last_step_;
   std::uint64_t logical_used_ = 0;
   std::size_t prefill_cursor_ = 0;

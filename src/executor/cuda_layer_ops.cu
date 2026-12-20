@@ -484,6 +484,9 @@ class CudaLayerOps final : public LayerOps {
   std::vector<IndexerSelection> qsa_layer(LayerContext& ctx) override;
   void moe(LayerContext& ctx) override;
   void lm_head(Sequence& seq, TokenId last_token, std::vector<float>& logits) override;
+  void release_gdn_state(GdnStateHandle handle) override {
+    if (handle.valid()) state_pool_.free(handle);
+  }
 
  private:
   void upload_weights(std::span<const TensorView> tensors);

@@ -190,6 +190,7 @@ struct Engine::Impl {
   bool step_once();
   bool step_with_capture(SeqId* capture,
                          std::vector<std::vector<float>>* captured_logits);
+  void release_retired_sequences();
   void allocate_gpu_pool();
 
   EngineConfig config;
@@ -389,6 +390,7 @@ bool Engine::Impl::step_with_capture(
     std::lock_guard<std::mutex> lock(scheduler_mutex);
     scheduler->on_step_done(output);
   }
+  release_retired_sequences();
   if (capture != nullptr && captured_logits != nullptr) {
     std::lock_guard<std::mutex> lock(scheduler_mutex);
     if (scheduler->generated(*capture).size() > before && !captured.empty())
@@ -404,6 +406,28 @@ bool Engine::Impl::step_with_capture(
 }
 
 bool Engine::Impl::step_once() { return step_with_capture(nullptr, nullptr); }
+
+void Engine::Impl::release_retired_sequences() {
+  std::vector<SeqId> retired;
+  std::vector<GdnStateHandle> handles;
+  {
+    std::lock_guard<std::mutex> lock(scheduler_mutex);
+    retired = scheduler->take_released();
+    handles.reserve(retired.size());
+    for (const SeqId id : retired) handles.push_back(scheduler->take_gdn_handle(id));
+  }
+  for (const SeqId id : retired) {
+    if (blocks) blocks->free_seq(id);
+  }
+  for (const GdnStateHandle handle : handles) {
+    if (!handle.valid()) continue;
+    if (layer_ops) {
+      layer_ops->release_gdn_state(handle);
+    } else if (state_pool) {
+      state_pool->free(handle);
+    }
+  }
+}
 
 Engine::Engine(EngineConfig config) : impl_(std::make_unique<Impl>(std::move(config))) {}
 Engine::~Engine() = default;
