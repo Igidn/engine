@@ -80,6 +80,7 @@ void launch_matvec(GgufType type, const std::uint8_t* weights, const float* x,
     case GgufType::IQ3_S: launch_gemv<BlockIQ3S>(weights, x, y, rows, cols, cuda_stream); return;
     case GgufType::IQ4_XS: launch_gemv<BlockIQ4Xs>(weights, x, y, rows, cols, cuda_stream); return;
     case GgufType::BF16: launch_gemv<BlockBF16>(weights, x, y, rows, cols, cuda_stream); return;
+    case GgufType::F32: launch_gemv<BlockF32>(weights, x, y, rows, cols, cuda_stream); return;
     default:
       throw std::invalid_argument("launch_matvec: unsupported type " +
                                   std::string(to_string(type)));

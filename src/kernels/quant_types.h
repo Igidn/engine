@@ -170,6 +170,12 @@ struct BlockBF16 {
 };
 static_assert(sizeof(BlockBF16) == 2);
 
+// Plain f32 element, so dense f32 weights share the same matvec path.
+struct BlockF32 {
+  float value;
+};
+static_assert(sizeof(BlockF32) == 4);
+
 inline constexpr std::int8_t kIq4NlValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
@@ -276,6 +282,11 @@ struct BlockTraits<BlockBF16> {
   static constexpr std::uint32_t kElements = 1;
   static constexpr GgufType kType = GgufType::BF16;
 };
+template <>
+struct BlockTraits<BlockF32> {
+  static constexpr std::uint32_t kElements = 1;
+  static constexpr GgufType kType = GgufType::F32;
+};
 
 // ------------------------------------------------------------ dequant
 
@@ -372,6 +383,8 @@ ENGINE_HD inline float block_element(const BlockQ6K& block, int index) {
   return half_to_float(block.d) * static_cast<float>(block.scales[is + 2 * quarter]) *
          static_cast<float>(q - 32);
 }
+
+ENGINE_HD inline float block_element(const BlockF32& block, int) { return block.value; }
 
 ENGINE_HD inline float block_element(const BlockBF16& block, int) {
   const std::uint32_t bits = static_cast<std::uint32_t>(block.bits) << 16;
