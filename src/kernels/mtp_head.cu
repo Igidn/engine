@@ -3,6 +3,7 @@
 // host reference.
 
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <cstdint>
 #include <stdexcept>

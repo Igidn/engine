@@ -3,6 +3,7 @@
 // no cp.async/TMA), one block per query head.
 
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <cmath>
 #include <cstdint>

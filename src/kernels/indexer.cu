@@ -3,6 +3,7 @@
 // 1/sqrt(dim). Block scores are reduced on the device and ranked on the host.
 
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cmath>

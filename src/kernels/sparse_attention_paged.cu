@@ -3,6 +3,7 @@
 // sm70: no cp.async/TMA; scalar loads with one block per query head.
 
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <cmath>
 #include <cstdint>
