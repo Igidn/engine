@@ -68,7 +68,8 @@ target_compile_features(httplib INTERFACE cxx_std_20)
 add_library(engine_kv STATIC
     src/kv/ram_backend.cpp
     src/kv/file_backend.cpp
-    src/kv/block_manager.cpp)
+    src/kv/block_manager.cpp
+    src/kv/paged_kv_accessor.cpp)
 add_library(engine::kv ALIAS engine_kv)
 target_include_directories(engine_kv PUBLIC src)
 target_link_libraries(engine_kv PUBLIC engine_config)
@@ -86,7 +87,8 @@ if(CUDAToolkit_FOUND)
         src/kernels/gdn_prefill.cu
         src/kernels/gdn_decode.cu
         src/kernels/indexer.cu
-        src/kernels/sparse_attention_contiguous.cu)
+        src/kernels/sparse_attention_contiguous.cu
+        src/kernels/sparse_attention_paged.cu)
     add_library(engine::kernels ALIAS engine_kernels)
     target_include_directories(engine_kernels PUBLIC src)
     target_link_libraries(engine_kernels PUBLIC CUDA::cudart engine_gguf)
@@ -160,6 +162,10 @@ if(BUILD_TESTING)
     target_link_libraries(block_manager_test PRIVATE engine_kv)
     add_test(NAME block_manager_test COMMAND block_manager_test)
 
+    add_executable(paged_kv_accessor_test tests/kv/test_paged_kv_accessor.cpp)
+    target_link_libraries(paged_kv_accessor_test PRIVATE engine_kv)
+    add_test(NAME paged_kv_accessor_test COMMAND paged_kv_accessor_test)
+
     add_executable(gguf_loader_test tests/gguf/test_gguf_loader.cpp)
     target_link_libraries(gguf_loader_test PRIVATE engine_gguf)
     add_test(NAME gguf_loader_test COMMAND gguf_loader_test)
@@ -198,6 +204,10 @@ if(BUILD_TESTING)
     add_executable(sparse_attention_test tests/kernels/test_sparse_attention.cpp)
     target_include_directories(sparse_attention_test PRIVATE src)
     add_test(NAME sparse_attention_test COMMAND sparse_attention_test)
+
+    add_executable(sparse_attention_paged_test tests/kernels/test_sparse_attention_paged.cpp)
+    target_include_directories(sparse_attention_paged_test PRIVATE src)
+    add_test(NAME sparse_attention_paged_test COMMAND sparse_attention_paged_test)
 
     add_executable(executor_test tests/executor/test_executor.cpp)
     target_link_libraries(executor_test PRIVATE engine_executor)
