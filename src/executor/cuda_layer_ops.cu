@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <bit>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -306,6 +308,36 @@ __global__ void gdn_norm_gate_kernel(float* data, const float* z, const float* w
     x[i] = x[i] * scale * weight[i] * (1.0f / (1.0f + expf(-zh[i])));
 }
 
+// Per-stream signed-sqrt gate of the PLE key/query dot products, applied to
+// the broadcast value.
+__global__ void ple_gate_kernel(float* gated, const float* key, const float* query,
+                                const float* value, int n, int hc) {
+  __shared__ float reduction[kThreads];
+  __shared__ float gates[8];
+  for (int stream = 0; stream < hc; ++stream) {
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+      sum += key[stream * n + i] * query[stream * n + i];
+    reduction[threadIdx.x] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+      if (threadIdx.x < stride) reduction[threadIdx.x] += reduction[threadIdx.x + stride];
+      __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+      const float scaled = reduction[0] / sqrtf(static_cast<float>(n));
+      const float magnitude = sqrtf(fmaxf(fabsf(scaled), 1e-6f));
+      gates[stream] = 1.0f / (1.0f + expf(-copysignf(magnitude, scaled)));
+    }
+    __syncthreads();
+  }
+  for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < n * hc;
+       index += blockDim.x * gridDim.x) {
+    const int stream = index / n;
+    gated[index] = value[index % n] * gates[stream];
+  }
+}
+
 // Softmax routing, top-k selection, weights renormalized over the selection.
 __global__ void moe_router_kernel(const float* logits, int n_experts, int top_k,
                                   std::uint32_t* ids, float* scales) {
@@ -464,6 +496,8 @@ class CudaLayerOps final : public LayerOps {
   void append_kv(LayerId layer, Sequence& seq, const float* k, const float* v,
                  std::uint32_t position);
   void run_moe(const CudaMoePlan& moe, const float* x);
+  void ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple, float* residual);
+  void ple_rows(SeqId seq, TokenId token);
 
   CudaModelPlan plan_;
   GdnStatePool& state_pool_;
@@ -511,6 +545,16 @@ class CudaLayerOps final : public LayerOps {
   float* shared_scale_ = nullptr;  // 1
 
   float* logits_ = nullptr;      // vocab
+  float* ple_emb_ = nullptr;     // ple_heads * ple_head_dim
+  float* ple_key_ = nullptr;     // hc_dim
+  float* ple_query_ = nullptr;   // hc_dim
+  float* ple_value_ = nullptr;   // hidden
+  float* ple_gated_ = nullptr;   // hc_dim
+  float* ple_conv_ = nullptr;    // hc_dim
+  std::vector<float> ple_emb_host_;
+  std::vector<float> ple_conv_host_;
+  std::map<SeqId, std::vector<float>> ple_history_;
+  std::map<SeqId, std::vector<TokenId>> ple_recent_;
   float* scores_ = nullptr;      // indexer/bookkeeping scratch
   std::uint32_t scores_capacity_ = 0;
   std::uint32_t tokens_in_step_ = 1;
@@ -589,6 +633,12 @@ void CudaLayerOps::allocate_scratch() {
       static_cast<std::uint64_t>(hidden),            // shared out
       1,                                            // shared scale
       static_cast<std::uint64_t>(plan_.vocab_size),  // logits
+      static_cast<std::uint64_t>(plan_.ple_head_dim) * plan_.ple_heads,  // ple emb
+      static_cast<std::uint64_t>(hc_dim),            // ple key
+      static_cast<std::uint64_t>(hc_dim),            // ple query
+      static_cast<std::uint64_t>(hidden),            // ple value
+      static_cast<std::uint64_t>(hc_dim),            // ple gated
+      static_cast<std::uint64_t>(hc_dim),            // ple conv
   };
   std::uint64_t total = 0;
   for (const std::uint64_t count : counts) total += count;
@@ -632,9 +682,17 @@ void CudaLayerOps::allocate_scratch() {
   shared_out_ = carve(hidden);
   shared_scale_ = carve(1);
   logits_ = carve(plan_.vocab_size);
+  ple_emb_ = carve(static_cast<std::uint64_t>(plan_.ple_head_dim) * plan_.ple_heads);
+  ple_key_ = carve(hc_dim);
+  ple_query_ = carve(hc_dim);
+  ple_value_ = carve(hidden);
+  ple_gated_ = carve(hc_dim);
+  ple_conv_ = carve(hc_dim);
 
   host_ids_.resize(plan_.top_k);
   host_scales_.resize(plan_.top_k);
+  ple_emb_host_.assign(static_cast<std::size_t>(plan_.ple_head_dim) * plan_.ple_heads, 0.0f);
+  ple_conv_host_.assign(hc_dim, 0.0f);
   ensure_residual(1);
 }
 
@@ -716,6 +774,107 @@ void CudaLayerOps::append_kv(LayerId layer, Sequence& seq, const float* k,
       static_cast<int>(plan_.kv_dim()));
 }
 
+void CudaLayerOps::ple_rows(SeqId seq, TokenId token) {
+  std::vector<TokenId>& recent = ple_recent_[seq];
+  const std::uint32_t ngram = plan_.ple_ngram;
+  std::vector<std::int64_t> context(ngram, static_cast<std::int64_t>(plan_.ple_eos_token));
+  context[0] = token;
+  bool cut = false;
+  for (std::uint32_t s = 1; s < ngram; ++s) {
+    const std::int64_t previous =
+        s <= recent.size() ? recent[recent.size() - s] : -1;
+    cut = cut || previous < 0 || previous == static_cast<std::int64_t>(plan_.ple_eos_token);
+    context[s] = cut ? static_cast<std::int64_t>(plan_.ple_eos_token) : previous;
+  }
+  recent.push_back(token);
+  while (recent.size() >= ngram) recent.erase(recent.begin());
+
+  std::vector<std::uint32_t> rows(plan_.ple_heads, 0);
+  for (std::uint32_t n = 2; n <= ngram; ++n) {
+    std::uint64_t mixed =
+        static_cast<std::uint64_t>(context[0]) * plan_.ple_layer_multipliers[0];
+    for (std::uint32_t j = 1; j < n; ++j)
+      mixed ^= static_cast<std::uint64_t>(context[j]) * plan_.ple_layer_multipliers[j];
+    const std::uint32_t base = (n - 2) * plan_.ple_heads_per_ngram;
+    for (std::uint32_t g = 0; g < plan_.ple_heads_per_ngram; ++g) {
+      const std::uint32_t head = base + g;
+      rows[head] = static_cast<std::uint32_t>(
+          mixed % plan_.ple_head_vocab_sizes[head] + plan_.ple_head_offsets[head]);
+    }
+  }
+
+  const std::uint64_t row_bytes =
+      quantized_row_bytes(plan_.ple_table.tensor->quant_type, plan_.ple_head_dim);
+  for (std::uint32_t head = 0; head < plan_.ple_heads; ++head) {
+    const std::uint8_t* row = plan_.ple_table.tensor->data +
+                             static_cast<std::uint64_t>(rows[head]) * row_bytes;
+    dequantize_row(plan_.ple_table.tensor->quant_type, row,
+                   ple_emb_host_.data() + static_cast<std::size_t>(head) * plan_.ple_head_dim,
+                   plan_.ple_head_dim);
+  }
+  CUDA_CHECK(cudaMemcpyAsync(ple_emb_, ple_emb_host_.data(),
+                             ple_emb_host_.size() * sizeof(float),
+                             cudaMemcpyHostToDevice, stream_));
+}
+
+void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
+                           float* residual) {
+  ple_rows(seq, token);
+  matvec(ple.key, ple_emb_, ple_key_);
+  matvec(ple.value, ple_emb_, ple_value_);
+  grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
+      ple_key_, ple_key_, reinterpret_cast<const float*>(device_weight(ple.norm_key.tensor)),
+      static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
+  grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
+      ple_query_, residual,
+      reinterpret_cast<const float*>(device_weight(ple.norm_query.tensor)),
+      static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
+  ple_gate_kernel<<<1, kThreads, 0, stream_>>>(
+      ple_gated_, ple_key_, ple_query_, ple_value_, static_cast<int>(plan_.hidden_dim),
+      static_cast<int>(plan_.hc));
+  grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
+      ple_gated_, ple_gated_, reinterpret_cast<const float*>(device_weight(ple.norm_conv.tensor)),
+      static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
+  CUDA_CHECK(cudaMemcpy(ple_conv_host_.data(), ple_gated_, plan_.hc_dim * sizeof(float),
+                        cudaMemcpyDeviceToHost));
+
+  // Dilated causal convolution over the hc-wide stream: the history lives on
+  // the host, one token per shift.
+  const std::size_t history_len =
+      static_cast<std::size_t>(plan_.ple_conv_kernel - 1) * plan_.ple_ngram;
+  std::vector<float>& history = ple_history_[seq];
+  if (history.size() != history_len * plan_.hc_dim)
+    history.assign(history_len * plan_.hc_dim, 0.0f);
+
+  const auto* weights = reinterpret_cast<const BlockBF16*>(ple.conv.tensor->data);
+  const std::int64_t taps = plan_.ple_conv_kernel;
+  std::vector<float> conv_out(plan_.hc_dim, 0.0f);
+  for (std::uint32_t c = 0; c < plan_.hc_dim; ++c) {
+    float acc = 0.0f;
+    for (std::int64_t tap = 0; tap < taps; ++tap) {
+      const float weight = block_element(weights[c * taps + tap], 0);
+      const std::int64_t step = (taps - 1 - tap) * plan_.ple_ngram;
+      const float input = step == 0
+                              ? ple_conv_host_[c]
+                              : history[static_cast<std::size_t>(history_len - step) *
+                                            plan_.hc_dim + c];
+      acc += weight * input;
+    }
+    conv_out[c] = acc;
+  }
+  std::memmove(history.data(), history.data() + plan_.hc_dim,
+               (history_len - 1) * plan_.hc_dim * sizeof(float));
+  std::memcpy(history.data() + (history_len - 1) * plan_.hc_dim,
+              ple_conv_host_.data(), plan_.hc_dim * sizeof(float));
+  CUDA_CHECK(cudaMemcpyAsync(ple_conv_, conv_out.data(), plan_.hc_dim * sizeof(float),
+                             cudaMemcpyHostToDevice, stream_));
+
+  add_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
+               stream_>>>(residual, ple_gated_, static_cast<int>(plan_.hc_dim));
+  add_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
+               stream_>>>(residual, ple_conv_, static_cast<int>(plan_.hc_dim));
+}
+
 void CudaLayerOps::gdn_layer(LayerContext& ctx) {
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   tokens_in_step_ = static_cast<std::uint32_t>(ctx.tokens.size());
@@ -746,6 +905,7 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
 
   for (std::size_t t = 0; t < ctx.tokens.size(); ++t) {
     float* residual = residual_ + t * plan_.hc_dim;
+    if (ctx.layer == plan_.ple_layer) ple_mix(ctx.seq.id, ctx.tokens[t], layer.ple, residual);
     hc_mix(layer.attn_hc, residual, mixed_, inject_);
 
     matvec(layer.gdn.wqkv_z, mixed_, qkv_);

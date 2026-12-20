@@ -41,7 +41,7 @@ ENGINE_HD inline float half_to_float(std::uint16_t half) {
         ++shift;
       }
       mantissa &= 0x3ffu;
-      bits = sign | (static_cast<std::uint32_t>(127 - 15 - shift) << 23) |
+      bits = sign | (static_cast<std::uint32_t>(127 - 14 - shift) << 23) |
              (mantissa << 13);
     }
   } else if (exponent == 31) {
