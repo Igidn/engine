@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "gguf/gguf_loader.h"
+#include "kernels/quant_tables.h"
 #include "gguf/gguf_reader.h"
 
 #if defined(__CUDACC__)
@@ -100,6 +101,75 @@ struct BlockIQ4Nl {
 };
 static_assert(sizeof(BlockIQ4Nl) == 18);
 
+// Super-block formats: 256 elements per block (ggml QK_K).
+struct BlockQ4K {
+  std::uint16_t d;
+  std::uint16_t dmin;
+  std::uint8_t scales[12];
+  std::uint8_t qs[128];
+};
+static_assert(sizeof(BlockQ4K) == 144);
+
+struct BlockQ5K {
+  std::uint16_t d;
+  std::uint16_t dmin;
+  std::uint8_t scales[12];
+  std::uint8_t qh[32];
+  std::uint8_t qs[128];
+};
+static_assert(sizeof(BlockQ5K) == 176);
+
+struct BlockQ6K {
+  std::uint8_t ql[128];
+  std::uint8_t qh[64];
+  std::int8_t scales[16];
+  std::uint16_t d;
+};
+static_assert(sizeof(BlockQ6K) == 210);
+
+struct BlockIQ2Xxs {
+  std::uint16_t d;
+  std::uint16_t qs[32];
+};
+static_assert(sizeof(BlockIQ2Xxs) == 66);
+
+struct BlockIQ2Xs {
+  std::uint16_t d;
+  std::uint16_t qs[32];
+  std::uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2Xs) == 74);
+
+struct BlockIQ2S {
+  std::uint16_t d;
+  std::uint8_t qs[64];
+  std::uint8_t qh[8];
+  std::uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2S) == 82);
+
+struct BlockIQ3S {
+  std::uint16_t d;
+  std::uint8_t qs[64];
+  std::uint8_t qh[8];
+  std::uint8_t signs[32];
+  std::uint8_t scales[4];
+};
+static_assert(sizeof(BlockIQ3S) == 110);
+
+struct BlockIQ4Xs {
+  std::uint16_t d;
+  std::uint16_t scales_h;
+  std::uint8_t scales_l[4];
+  std::uint8_t qs[128];
+};
+static_assert(sizeof(BlockIQ4Xs) == 136);
+
+struct BlockBF16 {
+  std::uint16_t bits;
+};
+static_assert(sizeof(BlockBF16) == 2);
+
 inline constexpr std::int8_t kIq4NlValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
@@ -161,6 +231,52 @@ struct BlockTraits<BlockIQ4Nl> {
   static constexpr GgufType kType = GgufType::IQ4_NL;
 };
 
+template <>
+struct BlockTraits<BlockQ4K> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::Q4_K;
+};
+template <>
+struct BlockTraits<BlockQ5K> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::Q5_K;
+};
+template <>
+struct BlockTraits<BlockQ6K> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::Q6_K;
+};
+template <>
+struct BlockTraits<BlockIQ2Xxs> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::IQ2_XXS;
+};
+template <>
+struct BlockTraits<BlockIQ2Xs> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::IQ2_XS;
+};
+template <>
+struct BlockTraits<BlockIQ2S> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::IQ2_S;
+};
+template <>
+struct BlockTraits<BlockIQ3S> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::IQ3_S;
+};
+template <>
+struct BlockTraits<BlockIQ4Xs> {
+  static constexpr std::uint32_t kElements = 256;
+  static constexpr GgufType kType = GgufType::IQ4_XS;
+};
+template <>
+struct BlockTraits<BlockBF16> {
+  static constexpr std::uint32_t kElements = 1;
+  static constexpr GgufType kType = GgufType::BF16;
+};
+
 // ------------------------------------------------------------ dequant
 
 ENGINE_HD inline float block_element(const BlockQ4_0& block, int index) {
@@ -197,6 +313,158 @@ ENGINE_HD inline float block_element(const BlockIQ4Nl& block, int index) {
   return half_to_float(block.d) * static_cast<float>(iq4nl_value(q));
 }
 
+ENGINE_HD inline void get_scale_min_k4(int j, const std::uint8_t* q, std::uint8_t& d,
+                                      std::uint8_t& m) {
+  if (j < 4) {
+    d = q[j] & 63;
+    m = q[j + 4] & 63;
+  } else {
+    d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+    m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+  }
+}
+
+ENGINE_HD inline float block_element(const BlockQ4K& block, int index) {
+  const int il = index / 64;
+  const int within = index % 64;
+  const int half = within / 32;
+  const int w = within % 32;
+  const int ir = w / 4;
+  const int l = w % 4;
+  const std::uint8_t q = block.qs[32 * il + 4 * ir + l];
+  const int nibble = half == 0 ? (q & 0x0F) : (q >> 4);
+  std::uint8_t scale = 0;
+  std::uint8_t min = 0;
+  get_scale_min_k4(2 * il + half, block.scales, scale, min);
+  return half_to_float(block.d) * static_cast<float>(scale) * static_cast<float>(nibble) -
+         half_to_float(block.dmin) * static_cast<float>(min);
+}
+
+ENGINE_HD inline float block_element(const BlockQ5K& block, int index) {
+  const int il = index / 64;
+  const int within = index % 64;
+  const int half = within / 32;
+  const int w = within % 32;
+  const int ir = w / 2;
+  const int offset = w % 2;
+  const std::uint8_t ql = block.qs[32 * il + 2 * ir + offset];
+  const int nibble = half == 0 ? (ql & 0x0F) : (ql >> 4);
+  const int high = (block.qh[2 * ir + offset] & (1 << (2 * il + half))) ? 16 : 0;
+  std::uint8_t scale = 0;
+  std::uint8_t min = 0;
+  get_scale_min_k4(2 * il + half, block.scales, scale, min);
+  return half_to_float(block.d) * static_cast<float>(scale) *
+             static_cast<float>(nibble + high) -
+         half_to_float(block.dmin) * static_cast<float>(min);
+}
+
+ENGINE_HD inline float block_element(const BlockQ6K& block, int index) {
+  const int ip = index / 128;
+  const int within = index % 128;
+  const int il = within % 32;
+  const int quarter = within / 32;
+  const int ql_index = 64 * ip + il + ((quarter == 1 || quarter == 3) ? 32 : 0);
+  const std::uint8_t ql = block.ql[ql_index];
+  const int shift = (quarter >= 2) ? 4 : 0;
+  const int qh = block.qh[32 * ip + il];
+  const int q = ((ql >> shift) & 0x0F) | (((qh >> (2 * quarter)) & 3) << 4);
+  const int is = 8 * ip + il / 16;
+  return half_to_float(block.d) * static_cast<float>(block.scales[is + 2 * quarter]) *
+         static_cast<float>(q - 32);
+}
+
+ENGINE_HD inline float block_element(const BlockBF16& block, int) {
+  const std::uint32_t bits = static_cast<std::uint32_t>(block.bits) << 16;
+#if defined(__CUDA_ARCH__)
+  return __uint_as_float(bits);
+#else
+  return std::bit_cast<float>(bits);
+#endif
+}
+
+ENGINE_HD inline float grid_byte(std::uint64_t entry, int index) {
+  return static_cast<float>((entry >> (8 * index)) & 0xFF);
+}
+
+ENGINE_HD inline float signed_grid_byte(std::uint64_t entry, std::uint8_t signs,
+                                       int index) {
+  const float magnitude = grid_byte(entry, index);
+  return (signs & quant_tables::kmask_iq2xs[index]) ? -magnitude : magnitude;
+}
+
+ENGINE_HD inline float block_element(const BlockIQ2Xxs& block, int index) {
+  const int ib = index / 32;
+  const int within = index % 32;
+  const int il = within / 8;
+  const int j = within % 8;
+  const std::uint16_t* q2 = block.qs + 4 * ib;
+  const std::uint8_t aux8 = reinterpret_cast<const std::uint8_t*>(q2)[il];
+  const std::uint32_t aux32 =
+      static_cast<std::uint32_t>(q2[2]) | (static_cast<std::uint32_t>(q2[3]) << 16);
+  const float d = half_to_float(block.d) * (0.5f + static_cast<float>(aux32 >> 28)) * 0.25f;
+  const std::uint8_t signs = quant_tables::ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+  return d * signed_grid_byte(quant_tables::iq2xxs_grid[aux8], signs, j);
+}
+
+ENGINE_HD inline float block_element(const BlockIQ2Xs& block, int index) {
+  const int ib = index / 32;
+  const int within = index % 32;
+  const int il = within / 8;
+  const int j = within % 8;
+  const std::uint16_t q = block.qs[4 * ib + il];
+  const float d = half_to_float(block.d) *
+                  (0.5f + static_cast<float>((block.scales[ib] >> (4 * (il / 2))) & 0xF)) *
+                  0.25f;
+  const std::uint8_t signs = quant_tables::ksigns_iq2xs[q >> 9];
+  return d * signed_grid_byte(quant_tables::iq2xs_grid[q & 511], signs, j);
+}
+
+ENGINE_HD inline float block_element(const BlockIQ2S& block, int index) {
+  const int ib = index / 32;
+  const int within = index % 32;
+  const int il = within / 8;
+  const int j = within % 8;
+  const std::uint32_t grid_index =
+      block.qs[4 * ib + il] | ((block.qh[ib] << (8 - 2 * il)) & 0x300);
+  const float d = half_to_float(block.d) *
+                  (0.5f + static_cast<float>((block.scales[ib] >> (4 * (il / 2))) & 0xF)) *
+                  0.25f;
+  const std::uint8_t signs = block.qs[32 + 4 * ib + il];
+  return d * signed_grid_byte(quant_tables::iq2s_grid[grid_index], signs, j);
+}
+
+ENGINE_HD inline float block_element(const BlockIQ3S& block, int index) {
+  const int ib = index / 32;
+  const int within = index % 32;
+  const int il = within / 8;
+  const int j = within % 8;
+  const std::uint8_t* qs = block.qs + 8 * ib;
+  const std::uint32_t grid1 =
+      qs[2 * il] | ((static_cast<std::uint32_t>(block.qh[ib]) << (8 - 2 * il)) & 256);
+  const std::uint32_t grid2 =
+      qs[2 * il + 1] | ((static_cast<std::uint32_t>(block.qh[ib]) << (7 - 2 * il)) & 256);
+  const float d = half_to_float(block.d) *
+                  (1.0f + 2.0f * static_cast<float>((block.scales[ib / 2] >> (4 * (ib % 2))) & 0xF));
+  const std::uint8_t signs = block.signs[4 * ib + il];
+  const std::uint32_t entry = j < 4 ? quant_tables::iq3s_grid[grid1]
+                                   : quant_tables::iq3s_grid[grid2];
+  const float magnitude = grid_byte(entry, j % 4);
+  return (signs & quant_tables::kmask_iq2xs[j]) ? -d * magnitude : d * magnitude;
+}
+
+ENGINE_HD inline float block_element(const BlockIQ4Xs& block, int index) {
+  const int ib = index / 32;
+  const int within = index % 32;
+  const int il = within / 4;
+  const int j = within % 4;
+  const std::uint8_t q = block.qs[16 * ib + 4 * il + j];
+  const int scale = ((block.scales_l[ib / 2] >> (4 * (ib % 2))) & 0xF) |
+                    ((static_cast<int>(block.scales_h >> (2 * ib)) & 3) << 4);
+  const float d = half_to_float(block.d) * static_cast<float>(scale - 32);
+  const int nibble = within < 16 ? (q & 0xF) : (q >> 4);
+  return d * static_cast<float>(iq4nl_value(nibble));
+}
+
 template <typename Block>
 ENGINE_HD void dequantize_block_row(const Block* blocks, float* out, int elements) {
   constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
@@ -224,11 +492,16 @@ constexpr QuantTypeInfo quant_type_info(GgufType type) {
     case GgufType::Q5_1: return {32, 24, true};
     case GgufType::Q8_0: return {32, 34, true};
     case GgufType::IQ4_NL: return {32, 18, true};
+    case GgufType::Q4_K: return {256, 144, true};
+    case GgufType::Q5_K: return {256, 176, true};
+    case GgufType::Q6_K: return {256, 210, true};
+    case GgufType::IQ2_XXS: return {256, 66, true};
+    case GgufType::IQ2_XS: return {256, 74, true};
+    case GgufType::IQ2_S: return {256, 82, true};
+    case GgufType::IQ3_S: return {256, 110, true};
+    case GgufType::IQ4_XS: return {256, 136, true};
     case GgufType::Q2_K: return {256, 84, false};
     case GgufType::Q3_K: return {256, 110, false};
-    case GgufType::Q4_K: return {256, 144, false};
-    case GgufType::Q5_K: return {256, 176, false};
-    case GgufType::Q6_K: return {256, 210, false};
     default: return {};
   }
 }
@@ -271,6 +544,46 @@ inline void dequantize_row(GgufType type, const std::uint8_t* source, float* out
       dequantize_block_row(reinterpret_cast<const BlockIQ4Nl*>(source), out,
                            static_cast<int>(elements));
       return;
+    case GgufType::Q4_K:
+      dequantize_block_row(reinterpret_cast<const BlockQ4K*>(source), out,
+                           static_cast<int>(elements));
+      return;
+    case GgufType::Q5_K:
+      dequantize_block_row(reinterpret_cast<const BlockQ5K*>(source), out,
+                           static_cast<int>(elements));
+      return;
+    case GgufType::Q6_K:
+      dequantize_block_row(reinterpret_cast<const BlockQ6K*>(source), out,
+                           static_cast<int>(elements));
+      return;
+    case GgufType::IQ4_XS:
+      dequantize_block_row(reinterpret_cast<const BlockIQ4Xs*>(source), out,
+                           static_cast<int>(elements));
+      return;
+    case GgufType::BF16:
+      dequantize_block_row(reinterpret_cast<const BlockBF16*>(source), out,
+                           static_cast<int>(elements));
+      return;
+#if !defined(__CUDACC__)
+    // Grid-based formats are host-reference only: the CUDA build keeps the
+    // codebook tables in device constant memory.
+    case GgufType::IQ2_XXS:
+      dequantize_block_row(reinterpret_cast<const BlockIQ2Xxs*>(source), out,
+                           static_cast<int>(elements));
+      return;
+    case GgufType::IQ2_XS:
+      dequantize_block_row(reinterpret_cast<const BlockIQ2Xs*>(source), out,
+                           static_cast<int>(elements));
+      return;
+    case GgufType::IQ2_S:
+      dequantize_block_row(reinterpret_cast<const BlockIQ2S*>(source), out,
+                           static_cast<int>(elements));
+      return;
+    case GgufType::IQ3_S:
+      dequantize_block_row(reinterpret_cast<const BlockIQ3S*>(source), out,
+                           static_cast<int>(elements));
+      return;
+#endif
     default:
       throw std::invalid_argument("dequantize_row: unsupported type " +
                                   std::string(to_string(type)));

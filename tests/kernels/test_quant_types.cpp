@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "kernels/quant_tables.h"
 #include "kernels/quant_types.h"
 
 namespace {
@@ -85,6 +86,108 @@ void test_dequantize_row() {
     CHECK(out[34] == 6.0f);
 }
 
+void test_k_quant_super_blocks() {
+    {  // q4_K with unit scale and full nibbles is 15 everywhere.
+        engine::BlockQ4K block{};
+        block.d = 0x3c00;
+        block.dmin = 0;
+        for (int i = 0; i < 4; ++i) block.scales[i] = 1;
+        for (int i = 8; i < 12; ++i) block.scales[i] = 1;
+        std::memset(block.qs, 0xff, sizeof(block.qs));
+        bool uniform = true;
+        for (int i = 0; i < 256; ++i) uniform = uniform && engine::block_element(block, i) == 15.0f;
+        CHECK(uniform);
+    }
+    {  // q5_K: unit scale, full nibbles and every high bit set is 31.
+        engine::BlockQ5K block{};
+        block.d = 0x3c00;
+        for (int i = 0; i < 4; ++i) block.scales[i] = 1;
+        for (int i = 8; i < 12; ++i) block.scales[i] = 1;
+        std::memset(block.qh, 0xff, sizeof(block.qh));
+        std::memset(block.qs, 0xff, sizeof(block.qs));
+        bool uniform = true;
+        for (int i = 0; i < 256; ++i) uniform = uniform && engine::block_element(block, i) == 31.0f;
+        CHECK(uniform);
+    }
+    {  // q6_K: unit scale and all bits set is 63 - 32 = 31.
+        engine::BlockQ6K block{};
+        block.d = 0x3c00;
+        for (int i = 0; i < 16; ++i) block.scales[i] = 1;
+        std::memset(block.ql, 0xff, sizeof(block.ql));
+        std::memset(block.qh, 0xff, sizeof(block.qh));
+        bool uniform = true;
+        for (int i = 0; i < 256; ++i) uniform = uniform && engine::block_element(block, i) == 31.0f;
+        CHECK(uniform);
+    }
+    CHECK(engine::quant_type_info(engine::GgufType::Q4_K).block_bytes == 144);
+    CHECK(engine::quant_type_info(engine::GgufType::Q6_K).block_elements == 256);
+    CHECK(engine::quantized_row_bytes(engine::GgufType::Q5_K, 512) == 2 * 176);
+}
+
+void test_iq_super_blocks() {
+    // All-zero weights select grid entry 0 and sign mask 0; the expected
+    // magnitude comes straight from the table entry's bytes.
+    const auto zero_byte = [](std::uint64_t entry, int index) {
+        return static_cast<float>((entry >> (8 * index)) & 0xff);
+    };
+    {
+        engine::BlockIQ2Xxs block{};
+        block.d = 0x3c00;
+        const float d = 0.25f * 0.5f;
+        bool ok = true;
+        for (int i = 0; i < 256; ++i) {
+            const int j = i % 8;
+            ok = ok && engine::block_element(block, i) ==
+                           d * zero_byte(engine::quant_tables::iq2xxs_grid[0], j);
+        }
+        CHECK(ok);
+    }
+    {
+        engine::BlockIQ2Xs block{};
+        block.d = 0x3c00;
+        const float d = 0.25f * 0.5f;
+        bool ok = true;
+        for (int i = 0; i < 256; ++i) {
+            const int j = i % 8;
+            ok = ok && engine::block_element(block, i) ==
+                           d * zero_byte(engine::quant_tables::iq2xs_grid[0], j);
+        }
+        CHECK(ok);
+    }
+    {
+        engine::BlockIQ3S block{};
+        block.d = 0x3c00;
+        bool ok = true;
+        for (int i = 0; i < 256; ++i) {
+            const int j = i % 8;
+            const int jj = j % 4;
+            const std::uint32_t entry = engine::quant_tables::iq3s_grid[0];
+            const float expected = static_cast<float>((entry >> (8 * jj)) & 0xff);
+            ok = ok && engine::block_element(block, i) == expected;
+        }
+        CHECK(ok);
+    }
+    {
+        engine::BlockIQ4Xs block{};
+        block.d = 0x3c00;
+        // scale 0 -> (0 - 32) * 1, nibble 0 -> iq4nl value -127.
+        CHECK(engine::block_element(block, 0) == -127.0f * -32.0f);
+    }
+    CHECK(engine::quant_type_info(engine::GgufType::IQ2_XXS).block_bytes == 66);
+    CHECK(engine::quant_type_info(engine::GgufType::IQ3_S).block_bytes == 110);
+    CHECK(engine::quantized_row_bytes(engine::GgufType::IQ4_XS, 512) == 2 * 136);
+}
+
+void test_bf16() {
+    engine::BlockBF16 one{0x3f80};  // 1.0
+    CHECK(engine::block_element(one, 0) == 1.0f);
+    std::vector<std::uint8_t> bytes;
+    append(bytes, engine::BlockBF16{0xc000});  // -2.0
+    std::vector<float> out(1, 0.0f);
+    engine::dequantize_row(engine::GgufType::BF16, bytes.data(), out.data(), 1);
+    CHECK(out[0] == -2.0f);
+}
+
 void test_matvec_reference() {
     constexpr std::uint64_t kRows = 3;
     constexpr std::uint64_t kCols = 64;  // two Q8_0 blocks per row
@@ -134,6 +237,9 @@ int main() {
     test_half_conversion();
     test_block_elements();
     test_dequantize_row();
+    test_k_quant_super_blocks();
+    test_iq_super_blocks();
+    test_bf16();
     test_matvec_reference();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
