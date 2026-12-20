@@ -99,6 +99,16 @@ target_compile_options(engine_tokenizer PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 
+# Sparse n-gram table reader (mmap, hashed row lookup, readahead pretouch).
+add_library(engine_ngram STATIC
+    src/ngram/ngram_service.cpp)
+add_library(engine::ngram ALIAS engine_ngram)
+target_include_directories(engine_ngram PUBLIC src)
+target_link_libraries(engine_ngram PUBLIC engine_gguf)
+target_compile_options(engine_ngram PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine_config_test tests/config/test_engine_config.cpp)
@@ -116,6 +126,10 @@ if(BUILD_TESTING)
     add_executable(tokenizer_test tests/tokenizer/test_tokenizer.cpp)
     target_link_libraries(tokenizer_test PRIVATE engine_tokenizer)
     add_test(NAME tokenizer_test COMMAND tokenizer_test)
+
+    add_executable(ngram_service_test tests/ngram/test_ngram_service.cpp)
+    target_link_libraries(ngram_service_test PRIVATE engine_ngram)
+    add_test(NAME ngram_service_test COMMAND ngram_service_test)
 
     add_executable(block_table_invariant_fuzz tests/fuzz/block_table_invariant_fuzz.cpp)
     target_include_directories(block_table_invariant_fuzz PRIVATE src)
