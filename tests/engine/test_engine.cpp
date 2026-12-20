@@ -240,12 +240,14 @@ void test_startup_errors() {
         engine::Engine engine(config);
         CHECK_THROWS(engine.initialize());
     }
-    {  // No compute backend.
+#if !defined(ENGINE_HAS_CUDA) || !ENGINE_HAS_CUDA
+    {  // No compute backend (CUDA builds auto-install the CUDA backend).
         engine::Engine engine(test_config(dir.path));
         engine.initialize();
         CHECK_THROWS(engine.step_once());
         CHECK_THROWS(engine.run());
     }
+#endif
 }
 
 }  // namespace
