@@ -217,6 +217,10 @@ set_target_properties(engine_main PROPERTIES OUTPUT_NAME engine)
 add_executable(model_info tools/model_info/main.cpp)
 target_link_libraries(model_info PRIVATE engine_gguf)
 
+# CUDA model plan summary for a real GGUF snapshot.
+add_executable(model_plan tools/model_plan/main.cpp)
+target_link_libraries(model_plan PRIVATE engine_executor)
+
 include(CTest)
 if(BUILD_TESTING)
     add_executable(engine_config_test tests/config/test_engine_config.cpp)

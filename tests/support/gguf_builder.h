@@ -35,6 +35,8 @@ struct MetaEntry {
   std::uint64_t number = 0;
   std::string text;
   std::vector<std::string> strings;
+  engine::GgufValueType element_type = engine::GgufValueType::String;
+  std::vector<std::uint64_t> numbers;
 };
 
 struct TensorEntry {
@@ -67,6 +69,13 @@ class GgufBuilder {
         {std::move(key), engine::GgufValueType::Array, 0, {}, std::move(values)});
     return *this;
   }
+  GgufBuilder& meta_u32_array(std::string key, std::vector<std::uint64_t> values) {
+    MetaEntry entry{std::move(key), engine::GgufValueType::Array};
+    entry.element_type = engine::GgufValueType::Uint32;
+    entry.numbers = std::move(values);
+    meta_.push_back(std::move(entry));
+    return *this;
+  }
   GgufBuilder& tensor(std::string name, std::vector<std::uint64_t> shape,
                       engine::GgufType type, std::vector<std::uint8_t> data = {}) {
     tensors_.push_back({std::move(name), std::move(shape), type, std::move(data)});
@@ -91,9 +100,14 @@ class GgufBuilder {
         case engine::GgufValueType::Bool: out.put(entry.number != 0 ? 1 : 0); break;
         case engine::GgufValueType::String: write_string(out, entry.text); break;
         case engine::GgufValueType::Array:
-          write_u32(out, static_cast<std::uint32_t>(engine::GgufValueType::String));
-          write_u64(out, entry.strings.size());
-          for (const std::string& value : entry.strings) write_string(out, value);
+          write_u32(out, static_cast<std::uint32_t>(entry.element_type));
+          if (entry.element_type == engine::GgufValueType::String) {
+            write_u64(out, entry.strings.size());
+            for (const std::string& value : entry.strings) write_string(out, value);
+          } else {
+            write_u64(out, entry.numbers.size());
+            for (const std::uint64_t value : entry.numbers) write_u32(out, static_cast<std::uint32_t>(value));
+          }
           break;
         default: throw std::runtime_error("unsupported test metadata type");
       }
