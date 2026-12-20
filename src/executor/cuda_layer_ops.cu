@@ -964,6 +964,9 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
 
     if (t + 1 == ctx.tokens.size()) {
       const std::string il = std::to_string(ctx.layer);
+      dump("linear_attn_qkv_mixed-" + il, qkv_, plan_.qkv_dim());
+      dump("z-" + il, z_, plan_.value_dim());
+      dump("state_pre-" + il, recurrent, layer_layout->recurrent_state_bytes / sizeof(float));
       dump("beta_alpha-" + il, lo_inject_, 2 * plan_.value_heads);
       dump("beta_sigmoid-" + il, gdn_beta_, plan_.value_heads);
       dump("gate-" + il, gdn_gate_, plan_.value_heads);
