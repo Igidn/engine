@@ -103,6 +103,10 @@ if(BUILD_TESTING)
     target_link_libraries(gguf_loader_test PRIVATE engine_gguf)
     add_test(NAME gguf_loader_test COMMAND gguf_loader_test)
 
+    add_executable(block_table_invariant_fuzz tests/fuzz/block_table_invariant_fuzz.cpp)
+    target_include_directories(block_table_invariant_fuzz PRIVATE src)
+    add_test(NAME block_table_invariant_fuzz COMMAND block_table_invariant_fuzz)
+
     if(CUDAToolkit_FOUND)
         add_executable(staged_fetch_test tests/kv/test_staged_fetch.cu)
         target_link_libraries(staged_fetch_test PRIVATE engine_kv CUDA::cudart)
