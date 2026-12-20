@@ -5,6 +5,7 @@
 // projections, stream-synchronized between layers.
 
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cmath>
