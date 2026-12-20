@@ -721,8 +721,7 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
                                cudaMemcpyDeviceToDevice, stream_));
 
     // beta/alpha come from the fused projection of the same input.
-    launch_matvec(*layer.gdn.beta_alpha.tensor, mixed_, lo_inject_, plan_.value_heads * 2,
-                  plan_.hidden_dim, stream_);
+    launch_matvec(*layer.gdn.beta_alpha.tensor, mixed_, lo_inject_, stream_);
     gdn_gates_kernel<<<(heads + 31) / 32, 32, 0, stream_>>>(
         reinterpret_cast<const float*>(layer.gdn.a.tensor->data),
         reinterpret_cast<const float*>(layer.gdn.dt_bias.tensor->data), lo_inject_,
