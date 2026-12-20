@@ -1031,6 +1031,10 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     matvec(layer.attention.wq, mixed_, q_full_);
     matvec(layer.attention.wk, mixed_, k_);
     matvec(layer.attention.wv, mixed_, v_);
+    if (t + 1 == ctx.tokens.size()) {
+      dump("Qcur_full-" + std::to_string(ctx.layer), q_full_, 2 * plan_.q_dim());
+      dump("Vcur-" + std::to_string(ctx.layer), v_, plan_.kv_dim());
+    }
     split_q_gate_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
                           stream_>>>(q_full_, q_, q_gate_, q_heads, head_dim);
     head_rmsnorm_kernel<<<q_heads, 128, 0, stream_>>>(
@@ -1039,6 +1043,10 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     head_rmsnorm_kernel<<<kv_heads, 128, 0, stream_>>>(
         k_, reinterpret_cast<const float*>(device_weight(layer.attention.k_norm.tensor)),
         kv_heads, head_dim, plan_.rms_epsilon);
+    if (t + 1 == ctx.tokens.size()) {
+      dump("Qcur_normed-" + std::to_string(ctx.layer), q_, plan_.q_dim());
+      dump("Kcur_normed-" + std::to_string(ctx.layer), k_, plan_.kv_dim());
+    }
 
     const int rope_blocks = static_cast<int>((std::max(q_heads, kv_heads) *
                                               (plan_.rope_dims / 2) + 127) / 128);
@@ -1048,6 +1056,10 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
     rope_partial_kernel<<<rope_blocks, 128, 0, stream_>>>(
         k_, kv_heads, head_dim, static_cast<int>(plan_.rope_dims), static_cast<int>(position),
         plan_.rope_theta);
+    if (t + 1 == ctx.tokens.size()) {
+      dump("Qcur-" + std::to_string(ctx.layer), q_, plan_.q_dim());
+      dump("Kcur-" + std::to_string(ctx.layer), k_, plan_.kv_dim());
+    }
 
     append_kv(ctx.layer, ctx.seq, k_, v_, position);
 
@@ -1060,8 +1072,14 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
                       layout_.gpu_block_bytes, seq_len, plan_.q_heads, plan_.kv_heads,
                       plan_.head_dim, attn_out_, stream_);
 
+    if (t + 1 == ctx.tokens.size()) {
+      dump("attn_pregate-" + std::to_string(ctx.layer), attn_out_, plan_.q_dim());
+      dump("gate_sigmoid-" + std::to_string(ctx.layer), q_gate_, plan_.q_dim());
+    }
     gate_attention_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
                             stream_>>>(attn_out_, q_gate_, q_heads * head_dim);
+    if (t + 1 == ctx.tokens.size())
+      dump("attn_gated-" + std::to_string(ctx.layer), attn_out_, plan_.q_dim());
     matvec(layer.attention.wo, attn_out_, block_out_);
     if (t + 1 == ctx.tokens.size())
       dump("attn_output-" + std::to_string(ctx.layer), block_out_, plan_.hidden_dim);
