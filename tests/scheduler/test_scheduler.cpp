@@ -24,9 +24,10 @@ std::vector<float> logits_for(engine::TokenId token, std::size_t vocab = 8) {
     return logits;
 }
 
-engine::EngineStepOutput output_for(engine::SeqId seq, engine::TokenId token) {
+engine::EngineStepOutput output_for(engine::SeqId seq, engine::TokenId token,
+                                    std::size_t vocab = 8) {
     engine::EngineStepOutput output;
-    output.results.push_back({seq, logits_for(token)});
+    output.results.push_back({seq, logits_for(token, vocab)});
     return output;
 }
 
@@ -164,7 +165,7 @@ void test_snapshot_preemption() {
     const engine::SeqId a = scheduler.submit({{1, 2}, 5});
     const engine::SeqId b = scheduler.submit({{3}, 5});
     scheduler.step();
-    scheduler.on_step_done(output_for(a, 9));
+    scheduler.on_step_done(output_for(a, 9, 16));
 
     scheduler.preempt(a, engine::PreemptionMode::Snapshot);
     CHECK(scheduler.swapped_count() == 1);
@@ -207,6 +208,36 @@ void test_missing_output_and_argmax() {
     CHECK(engine::Scheduler::argmax(logits) == 1);  // ties go to the lowest index
 }
 
+void test_release_tracking() {
+    engine::Scheduler scheduler({.chunked_prefill_tokens = 8, .max_running_seqs = 2});
+    const engine::SeqId id = scheduler.submit({{1, 2}, 1});
+
+    engine::EngineStepInput input = scheduler.step();
+    CHECK(input.items.size() == 1);
+    input.items[0].seq->gdn_handle = engine::GdnStateHandle{123};
+    scheduler.on_step_done(output_for(id, 3));
+    CHECK(scheduler.finished(id));
+
+    CHECK((scheduler.take_released() == std::vector<engine::SeqId>{id}));
+    CHECK(scheduler.take_released().empty());
+    CHECK(scheduler.take_gdn_handle(id) == engine::GdnStateHandle{123});
+    CHECK(scheduler.take_gdn_handle(id) == engine::GdnStateHandle::invalid());
+
+    // Cancelling a running sequence retires it too.
+    const engine::SeqId cancelled = scheduler.submit({{4}, 5});
+    scheduler.step();
+    scheduler.cancel(cancelled);
+    CHECK((scheduler.take_released() == std::vector<engine::SeqId>{cancelled}));
+
+    // Snapshot preemption keeps the GDN state; recompute preemption retires it.
+    const engine::SeqId preempted = scheduler.submit({{5}, 5});
+    scheduler.step();
+    scheduler.preempt(preempted, engine::PreemptionMode::Snapshot);
+    CHECK(scheduler.take_released().empty());
+    scheduler.preempt(preempted, engine::PreemptionMode::Recompute);
+    CHECK((scheduler.take_released() == std::vector<engine::SeqId>{preempted}));
+}
+
 }  // namespace
 
 int main() {
@@ -218,6 +249,7 @@ int main() {
     test_snapshot_preemption();
     test_cancel();
     test_missing_output_and_argmax();
+    test_release_tracking();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;
