@@ -109,10 +109,10 @@ void test_drive_steps() {
     const test_support::TempDir dir;
     write_model(dir.path);
     engine::Engine engine(test_config(dir.path));
+    engine.set_layer_ops(std::make_unique<ToyLayerOps>());
     engine.initialize();
     CHECK(engine.initialized());
     CHECK(engine.config().model_path == dir.path.string());
-    engine.set_layer_ops(std::make_unique<ToyLayerOps>());
     CHECK(!engine.step_once());  // nothing submitted yet
 
     const engine::SeqId seq = engine.generation_service().submit({{0, 1}, 2});
@@ -137,8 +137,8 @@ void test_generate_trace() {
     const test_support::TempDir dir;
     write_model(dir.path);
     engine::Engine engine(test_config(dir.path));
-    engine.initialize();
     engine.set_layer_ops(std::make_unique<ToyLayerOps>());
+    engine.initialize();
 
     const std::vector<engine::TokenId> prompt{0, 1};
     const engine::GenerationTrace trace = engine.generate(prompt, 2);
@@ -169,8 +169,8 @@ void test_api_roundtrip() {
     const test_support::TempDir dir;
     write_model(dir.path);
     engine::Engine engine(test_config(dir.path));
-    engine.initialize();
     engine.set_layer_ops(std::make_unique<ToyLayerOps>());
+    engine.initialize();
     CHECK(engine.start_api());
     CHECK(engine.api_port() != 0);
 
