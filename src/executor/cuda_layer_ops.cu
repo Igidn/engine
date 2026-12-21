@@ -1236,6 +1236,9 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
 std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   tokens_in_step_ = static_cast<std::uint32_t>(ctx.tokens.size());
+  if (ctx.layer == 3)
+    fprintf(stderr, "DBG qsa step: tokens=%zu num_tokens=%u decode=%d\n",
+            ctx.tokens.size(), ctx.seq.num_tokens, static_cast<int>(ctx.decode));
   if (ctx.layer == 0) seed_residual(ctx.tokens);
 
   std::vector<IndexerSelection> selections;
@@ -1306,6 +1309,9 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
            static_cast<std::size_t>(plan_.indexer_heads) * plan_.indexer_dim);
     const int indexer_rope_blocks = static_cast<int>(
         (plan_.indexer_heads * (plan_.rope_dims / 2) + 127) / 128);
+    if (ctx.layer == 3)
+      fprintf(stderr, "DBG idxrope launch: pos=%u blocks=%d\n", position,
+              indexer_rope_blocks);
     rope_partial_kernel<<<indexer_rope_blocks, 128, 0, stream_>>>(
         indexer_q_, static_cast<int>(plan_.indexer_heads),
         static_cast<int>(plan_.indexer_dim), static_cast<int>(plan_.rope_dims),
