@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -47,7 +48,8 @@ int failures = 0;
         }                                                                      \
     } while (0)
 
-void write_model(const std::filesystem::path& dir) {
+void write_model(const std::filesystem::path& dir,
+                 std::optional<std::uint32_t> eos_token = std::nullopt) {
     test_support::GgufBuilder builder;
     builder.meta_string("general.architecture", "qwen4")
         .meta_u32("qwen4.block_count", 4)
@@ -55,6 +57,7 @@ void write_model(const std::filesystem::path& dir) {
         .meta_u32("qwen4.attention.head_count_kv", 2)
         .meta_u32("qwen4.attention.key_length", 256)
         .meta_u32("qwen4.embedding_length", 2560);
+    if (eos_token) builder.meta_u32("tokenizer.ggml.eos_token_id", *eos_token);
     builder.meta_string_array("tokenizer.ggml.tokens",
                               {"a", "b", "c", "d", "<s>", "<|user|>", "<|assistant|>", "hi", " "});
     builder.meta_string("tokenizer.chat_template",
@@ -226,6 +229,27 @@ private:
     int released_ = 0;
 };
 
+void test_eos_stops_generation() {
+    const test_support::TempDir dir;
+    write_model(dir.path, 7);
+    engine::Engine engine(test_config(dir.path));
+    engine.set_layer_ops(std::make_unique<ToyLayerOps>());
+    engine.initialize();
+    CHECK(engine.tokenizer().eos_token() == 7);
+
+    // ToyLayerOps emits `last % 8`, so a prompt ending in 7 samples EOS next:
+    // the sequence finishes without emitting it.
+    const std::vector<engine::TokenId> eos_prompt{7};
+    const engine::GenerationTrace stopped = engine.generate(eos_prompt, 10);
+    CHECK(stopped.tokens.empty());
+    CHECK(stopped.logits.empty());
+
+    // A stream that never samples EOS still runs to the cap.
+    const std::vector<engine::TokenId> plain_prompt{0};
+    const engine::GenerationTrace full = engine.generate(plain_prompt, 2);
+    CHECK(full.tokens.size() == 2);
+}
+
 void test_gdn_state_lifecycle() {
     const test_support::TempDir dir;
     write_model(dir.path);
@@ -340,6 +364,7 @@ void test_startup_errors() {
 int main() {
     test_drive_steps();
     test_generate_trace();
+    test_eos_stops_generation();
     test_gdn_state_lifecycle();
     test_api_roundtrip();
     test_run_and_stop();
