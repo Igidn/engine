@@ -308,6 +308,63 @@ __global__ void moe_expert_rows_kernel(const Block* weights, const float* x,
   }
 }
 
+// Fused gate+up over an expert's assignment bucket: the same tiling as the
+// single-stack kernel, but one block computes both dots per element and writes
+// silu(gate) * up. Per-dot accumulation order is unchanged, so the activation
+// is bit-identical to the two-launch path.
+template <typename Block>
+__global__ void moe_expert_rows_pair_kernel(const Block* gate_weights,
+                                            const Block* up_weights, const float* x,
+                                            const int* counts, const int* offsets,
+                                            const int* assignments, float* out,
+                                            int rows, int cols, int top_k) {
+  constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  const int expert = blockIdx.x / rows;
+  const int row = blockIdx.x % rows;
+  const int assigned = counts[expert];
+  if (assigned == 0) return;
+  const int blocks_per_row = cols / kElements;
+  const Block* gate_row =
+      gate_weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
+  const Block* up_row =
+      up_weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
+  const int per_thread = cols / blockDim.x;
+  __shared__ float shared[kMoeTokenTile * (kThreads / 32)];
+  __shared__ float sums[kMoeTokenTile];
+  __shared__ float gate_sums[kMoeTokenTile];
+
+  for (int tile_start = 0; tile_start < assigned; tile_start += kMoeTokenTile) {
+    const int tile = min(kMoeTokenTile, assigned - tile_start);
+    float gate_acc[kMoeTokenTile] = {};
+    float up_acc[kMoeTokenTile] = {};
+    for (int j = 0; j < per_thread; ++j) {
+      const int element = threadIdx.x + j * blockDim.x;
+      const float gate_weight =
+          block_element(gate_row[element / kElements], element % kElements);
+      const float up_weight =
+          block_element(up_row[element / kElements], element % kElements);
+      for (int t = 0; t < tile; ++t) {
+        const int assignment = assignments[offsets[expert] + tile_start + t];
+        const int token = assignment / top_k;
+        const float value = x[static_cast<std::int64_t>(token) * cols + element];
+        gate_acc[t] += gate_weight * value;
+        up_acc[t] += up_weight * value;
+      }
+    }
+    moe_reduce_tile(gate_acc, shared, sums);
+    if (threadIdx.x < kMoeTokenTile) gate_sums[threadIdx.x] = sums[threadIdx.x];
+    __syncthreads();
+    moe_reduce_tile(up_acc, shared, sums);
+    if (threadIdx.x < tile) {
+      const int position = offsets[expert] + tile_start + threadIdx.x;
+      const float gate = gate_sums[threadIdx.x];
+      out[static_cast<std::int64_t>(position) * rows + row] =
+          (gate / (1.0f + expf(-gate))) * sums[threadIdx.x];
+    }
+    __syncthreads();
+  }
+}
+
 // One (expert, row) of the down stack: the activation rows are stored in
 // sorted-expert order, the result goes back to the assignment's own row.
 template <typename Block>
@@ -854,6 +911,45 @@ void launch_expert_rows(GgufType type, const std::uint8_t* weights, const float*
     case GgufType::IQ4_XS: launch_expert_rows_typed<BlockIQ4Xs>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
     case GgufType::BF16: launch_expert_rows_typed<BlockBF16>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
     case GgufType::F32: launch_expert_rows_typed<BlockF32>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    default:
+      throw std::invalid_argument("cuda backend: unsupported MoE expert type " +
+                                  std::string(to_string(type)));
+  }
+}
+
+template <typename Block>
+void launch_expert_rows_pair_typed(const std::uint8_t* gate, const std::uint8_t* up,
+                                   const float* x, const int* counts,
+                                   const int* offsets, const int* assignments,
+                                   float* out, int experts, int rows, int cols,
+                                   int top_k, cudaStream_t stream) {
+  moe_expert_rows_pair_kernel<Block><<<experts * rows, kThreads, 0, stream>>>(
+      reinterpret_cast<const Block*>(gate), reinterpret_cast<const Block*>(up), x,
+      counts, offsets, assignments, out, rows, cols, top_k);
+}
+
+void launch_expert_rows_pair(GgufType type, const std::uint8_t* gate,
+                             const std::uint8_t* up, const float* x,
+                             const int* counts, const int* offsets,
+                             const int* assignments, float* out, int experts,
+                             int rows, int cols, int top_k, cudaStream_t stream) {
+  switch (type) {
+    case GgufType::Q4_0: launch_expert_rows_pair_typed<BlockQ4_0>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::Q4_1: launch_expert_rows_pair_typed<BlockQ4_1>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::Q5_0: launch_expert_rows_pair_typed<BlockQ5_0>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::Q5_1: launch_expert_rows_pair_typed<BlockQ5_1>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::Q8_0: launch_expert_rows_pair_typed<BlockQ8_0>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::IQ4_NL: launch_expert_rows_pair_typed<BlockIQ4Nl>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::Q4_K: launch_expert_rows_pair_typed<BlockQ4K>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::Q5_K: launch_expert_rows_pair_typed<BlockQ5K>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::Q6_K: launch_expert_rows_pair_typed<BlockQ6K>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::IQ2_XXS: launch_expert_rows_pair_typed<BlockIQ2Xxs>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::IQ2_XS: launch_expert_rows_pair_typed<BlockIQ2Xs>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::IQ2_S: launch_expert_rows_pair_typed<BlockIQ2S>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::IQ3_S: launch_expert_rows_pair_typed<BlockIQ3S>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::IQ4_XS: launch_expert_rows_pair_typed<BlockIQ4Xs>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::BF16: launch_expert_rows_pair_typed<BlockBF16>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
+    case GgufType::F32: launch_expert_rows_pair_typed<BlockF32>(gate, up, x, counts, offsets, assignments, out, experts, rows, cols, top_k, stream); return;
     default:
       throw std::invalid_argument("cuda backend: unsupported MoE expert type " +
                                   std::string(to_string(type)));
@@ -2409,16 +2505,27 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
   moe_scatter_assignments_kernel<<<(assignments + kThreads - 1) / kThreads, kThreads, 0,
                                    stream_>>>(batch_.expert_ids, batch_.expert_cursor,
                                               batch_.assignments, assignments);
-  launch_expert_rows(layer.moe.gate_exps.tensor->quant_type,
+  const GgufType gate_type = layer.moe.gate_exps.tensor->quant_type;
+  const GgufType up_type = layer.moe.up_exps.tensor->quant_type;
+  if (gate_type == up_type) {
+    launch_expert_rows_pair(
+        gate_type, device_weight(layer.moe.gate_exps.tensor),
+        device_weight(layer.moe.up_exps.tensor), batch_.mixed, batch_.expert_counts,
+        batch_.expert_offsets, batch_.assignments, batch_.expert_gate, experts,
+        static_cast<int>(plan_.expert_ff), static_cast<int>(hidden),
+        static_cast<int>(top_k), stream_);
+  } else {
+  launch_expert_rows(gate_type,
                      device_weight(layer.moe.gate_exps.tensor), batch_.mixed,
                      batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
                      batch_.expert_gate, experts, static_cast<int>(plan_.expert_ff),
                      static_cast<int>(hidden), static_cast<int>(top_k), false, stream_);
-  launch_expert_rows(layer.moe.up_exps.tensor->quant_type,
+  launch_expert_rows(up_type,
                      device_weight(layer.moe.up_exps.tensor), batch_.mixed,
                      batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
                      batch_.expert_gate, experts, static_cast<int>(plan_.expert_ff),
                      static_cast<int>(hidden), static_cast<int>(top_k), true, stream_);
+  }
   launch_expert_down(layer.moe.down_exps.tensor->quant_type,
                      device_weight(layer.moe.down_exps.tensor), batch_.expert_gate,
                      batch_.expert_counts, batch_.expert_offsets, batch_.assignments,

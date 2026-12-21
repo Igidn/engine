@@ -280,3 +280,74 @@ per chunk, `int4` weight loads) was also implemented and reverted
 golden token (56.42%, below the 56.52% floor). The copy list's #6/#7 notes
 record this; #7's vector loads need a gate change to be viable.
 
+
+## Round 13: two-tier gate policy, pooled-key cache, gate/up fusion
+
+The long-context golden entries are knife-edge against the T4 capture (8K:
+KL mean 0.108 but median 0.00027), so any summation-order change flips the
+greedy stream even when the kernel matches its own reference. Round 13 defines
+the policy that separates those cases in `tools/harness/gate_policy.md`:
+order-preserving changes must match the host reference bitwise and reproduce
+the golden output byte for byte; order-changing changes are gated on smoke
+top-1 >= 56.52% and, per long entry, top-1 >= 95% and KL mean within the
+measured llama.cpp-on-V100 deviation from the capture.
+
+That V100 budget was measured, not assumed: `tools/harness/v100_reference.cpp`
+runs llama.cpp on the V100 with the golden's own prompt ids and continuation
+(q8_0 KV, flash attention) and emits the same top-k stream. Against the T4
+golden:
+
+| entry | llama.cpp V100 | engine (exact build) |
+|---|---|---|
+| long-needle-8k | 47/48, KL mean 0.4276 | 48/48, KL 0.1079 |
+| long-chat-recall | 20/20, KL mean 0.0070 | 20/20, KL 0.0002 |
+| long-needle-32k | 8/8, KL mean 0.4793 | 8/8, KL 0.358 |
+
+llama.cpp's own V100 kernels are further from the capture than this engine on
+all three entries and flip a token on 8K. `tools/harness/gate.py` applies the
+documented thresholds to a `compare.py --report`.
+
+Landed this round:
+
+- **#12 pooled-key cache** (`55197d4`). `select_blocks` re-pooled every
+  completed block for every token, O(n) codec work per token in decode and a
+  quadratic term in prefill, although a block's pooled key does not depend on
+  the query. The cache is per layer, keyed by sequence (SeqIds are never
+  reused), and invalidated only when the pool is reallocated; indexer capacity
+  now grows geometrically instead of reallocating every four tokens. Exact
+  tier: smoke and long-needle-8k output are byte-identical to the Round 12
+  binary (8K: 48/48, KL 0.107925). API at 8K: decode p50 19.564 -> 23.252
+  tok/s (+18.9%), TPOT 51 -> 43 ms; TTFT 128.4 -> 131.5 s (noise; no prefill
+  win claimed). At 2K: 26.138 -> 26.028 tok/s, TTFT 20.08 -> 19.73 s.
+- **#8 gate/up fusion** (`94acc65`). Gate and up share a quant type in this
+  model (both IQ2_XXS), so one block computes both row dots and writes
+  `silu(gate) * up`; the expressions are unchanged, so the activation is
+  bit-identical (smoke byte-identical). API at 2K: decode 26.123 -> 26.107
+  tok/s, TTFT 19.81 -> 19.72 s - a launch and one activation round trip less,
+  but no measurable wall-time win.
+
+Attempted and reverted:
+
+- **#3 half2 V accumulation**. `__hfma2` over dimension pairs with an fp16
+  accumulator (Tier S): 2K decode 26.116 -> 24.299 tok/s and TTFT 19.72 ->
+  21.51 s. The fp32 V scratch still has to be loaded and converted per
+  element, and only 128 of 256 threads stay active. Reverted.
+- **Score-pass shared staging** (exact): staging each key tile through shared
+  memory to coalesce the strided reads left TTFT unchanged (19.64 -> 19.82 s),
+  so it was dropped rather than carried.
+
+Still open, with the reason each is blocked:
+
+- **#5 dp4a GEMV**: the decode bottleneck is the expert stacks - IQ2_XXS gate
+  and up, IQ2_XS down - so a real win needs q8_1 activation quantization plus
+  integer dots for grid-codebook types, not just the simple block formats. It
+  is Tier S and is the next large item.
+- **#7 vectorized block loads**: block strides (Q4_0 18 B, Q8_0 34 B, IQ2_XXS
+  66 B, IQ4_XS 136 B) leave `qs` two-byte aligned, so 16-byte loads require a
+  row-layout change; the contiguous thread ownership they imply is the chunked
+  GEMV that measured slower (`34b57ce`).
+- **#9 MoE top-k fusion**: the router already normalizes in-kernel; the
+  remaining serial slot loop is a small share.
+- **#11 device-side indexer top-k**: the host sync is consumed by the
+  prefetcher's working-set pin, which takes block ids on the host, so a device
+  top-k alone would only remove the host sort.
