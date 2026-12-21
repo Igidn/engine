@@ -108,15 +108,86 @@ llama.cpp's K+V rows rather than this engine's packed rows (12,240/6,480
 plus block padding), and q4_0 KV is covered by unit tests but not by a
 golden gate.
 
+## Round 10: chunked prefill, grouped experts, parallel router
+
+Prefill was token-serial: every matvec re-read the whole weight matrix for
+one token. A chunk now runs its dense projections as batched matmuls while
+the stateful stages stay serial:
+
+- **Batched matmul** (`src/kernels/quant_matmul.cu`): `Y[t][r] = sum_c
+  X[t][c] * W[r][c]`. One 64x64 output tile per block, a 4x4 register tile
+  per thread, K step of 32. A weight tile is dequantized once and reused
+  across 64 tokens, so weight bytes are read once per token tile instead of
+  once per token. A CUDA test compares every row/token tail against the
+  per-token GEMV.
+- **Chunked prefill** (`gdn_layer_prefill`, `qsa_layer_prefill`, `moe_prefill`
+  in `cuda_layer_ops.cu`): the dense projections of a chunk (hyper-connection
+  mixers, GDN qkv/z and out, QSA q/k/v/indexer/out, PLE key/value, MoE router
+  and shared expert) run as matmuls over one arena of per-token slices. GDN
+  convolution/delta, KV append, indexer selection and sparse attention stay
+  token-serial; decode keeps the scalar path unchanged. Chunks below 16
+  tokens stay on the GEMV path.
+- **Grouped routed experts**: a chunk's top-k assignments are bucketed by
+  expert on the device (count, prefix sum, atomic scatter) and one block per
+  (expert, row) serves the whole bucket, so a weight row is dequantized once
+  per eight assignments instead of once per assignment.
+- **Block-parallel router**: one block per token, one thread per expert, a
+  paired (value, index) reduction with the lowest index winning ties.
+- **Paged attention**: 256 threads per block instead of 128 (measured 17%
+  faster at 2K; 512 measured the same as 256).
+- The fused qkv projection wrote `value_dim` past its buffer (the gate half
+  silently aliased the next arena buffer); the buffer now covers qkv+gate and
+  the gate half is its tail.
+
+CLI wall time for a 2K/8K-token prefill plus one token, same prompt and
+method, including the ~6.3 s model load:
+
+| metric | Round 9 | Round 10 |
+|---|---:|---:|
+| 2K prefill+1, wall (s) | 122.0 | 43.4 |
+| 8K prefill+1, wall (s) | 501.5 | 223.3 |
+| decode at 2K, tok/s | 16.4 (fp32 KV) | 19.9 (q8_0 KV) |
+
+Decode is the 64-step delta between two runs (max-new-tokens 1 and 65) on the
+same 2K prompt. The 16.4 figure is the Round 7 fp32-KV number; Round 9 moved
+the KV cache to q8_0, whose dequantization sits in the attention inner loop.
+This round's decode-side changes are the 256-thread attention block and the
+parallel router/rmsnorm.
+
+Golden gate, q8_0 KV (smoke in one process, long entries one process each):
+
+| suite | Round 9 | Round 10 |
+|---|---|---|
+| smoke (12 entries, 1005 tokens) | 56.32% top-1, KL 10.25 | **56.52%**, KL 10.29 (median 0.0143) |
+| long-needle-8k | 48/48 | **48/48**, KL 0.078 |
+| long-needle-32k | 8/8 | **8/8**, KL 0.358 |
+| long-chat-recall | 20/20 | **20/20**, KL 0.0002 |
+
+q4_0 KV gate (previously unit-tested only): smoke **53.57% top-1**, KL 11.22
+(median 0.0304) over 980 tokens - the recorded floor for q4_0 runs. The long
+suite is not gated for q4_0.
+
+Memory budget: `bytes_per_token` is now this engine's geometry, 12,800 B
+(q8_0) / 7,040 B (q4_0) per token across the 10 QSA layers - 36 whole
+32-element blocks per row for k, v and the indexer key (1,224 / 648 B) plus
+the 56 B of per-row tail padding to the 4 KiB transport unit. The old
+10,880/5,440 figures were llama.cpp's K+V rows and over-estimated logical
+capacity by 17-29%. At the defaults the GPU pool is 1.5625 GiB, the VRAM
+reserve 2,821 MiB, and the 20 GiB host pool holds 1,677,721 tokens.
+
 ## Notes
 
-- The engine's prefill is token-serial (each token re-reads the weights), the
-  structural reason for the ~100x gap to llama.cpp's batched prefill. Decode
-  is ~4.8x behind llama.cpp (16.4 vs 78.6 tok/s).
-- nsys profile (chat-capital entry): matvec kernels ~57% of GPU time (IQ4_XS
-  GEMV alone 26%), MoE row/down kernels ~25%, grouped rmsnorm 3.8%, GDN delta
-  3.6%, router 2.4%. `ncu` is unavailable on this host (no permission to GPU
-  performance counters), so kernel-level stall attribution is open.
+- Prefill runs as a chunked pipeline since Round 10: dense projections as
+  batched matmuls, routed experts grouped by expert, and only the stateful
+  stages token-serial. Against llama.cpp's pp 1824 tok/s the engine now
+  processes roughly 55 tok/s at 2K and 38 tok/s at 8K. The remaining gap is
+  sparse attention (~60% of prefill GPU time), which is still one block per
+  query head and one query token at a time.
+- nsys profile (2K prefill, Round 10): paged attention 60%, GDN delta 7.5%,
+  grouped MoE row/down ~22%, batched matmuls ~10%, l2norm/head norms ~2%.
+  `ncu` is unavailable on this host (no permission to GPU performance
+  counters), so kernel-level stall attribution is open.
 - Remaining decode opportunities: GEMV inner-loop dequant cost (per-element
-  block header/table work), MoE router top-k still single-threaded, attention
-  re-reads KV per query head (8x redundant per KV head), prefill batching.
+  block header/table work: IQ4_XS recomputes its sub-block scale and the fp16
+  header conversion for every element), attention re-reads KV per query head
+  (8x redundant per KV head), attention softmax.
