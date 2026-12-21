@@ -2333,10 +2333,6 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
   moe_scatter_assignments_kernel<<<(assignments + kThreads - 1) / kThreads, kThreads, 0,
                                    stream_>>>(batch_.expert_ids, batch_.expert_cursor,
                                               batch_.assignments, assignments);
-  dump("dbg_ids_all-" + std::to_string(ctx.layer),
-       reinterpret_cast<const float*>(batch_.expert_ids), count * top_k);
-  dump("dbg_assignments_early-" + std::to_string(ctx.layer),
-       reinterpret_cast<const float*>(batch_.assignments), count * top_k);
   launch_expert_rows(layer.moe.gate_exps.tensor->quant_type,
                      device_weight(layer.moe.gate_exps.tensor), batch_.mixed,
                      batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
@@ -2375,18 +2371,6 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
     const std::int64_t last = count - 1;
     dump("ffn_moe_logits-" + il, batch_.router + last * plan_.n_experts, plan_.n_experts);
     dump("ffn_moe_weights-" + il, batch_.expert_scales + last * top_k, top_k);
-    dump("dbg_ids-" + il, reinterpret_cast<const float*>(batch_.expert_ids + last * top_k), top_k);
-    dump("dbg_gate-" + il, batch_.expert_gate + last * top_k * plan_.expert_ff,
-         top_k * plan_.expert_ff);
-    dump("dbg_down-" + il, batch_.expert_down + last * top_k * hidden, top_k * hidden);
-    dump("dbg_assignments-" + il, reinterpret_cast<const float*>(batch_.assignments),
-         count * top_k);
-    dump("dbg_counts-" + il, reinterpret_cast<const float*>(batch_.expert_counts),
-         plan_.n_experts);
-    dump("dbg_offsets-" + il, reinterpret_cast<const float*>(batch_.expert_offsets),
-         plan_.n_experts);
-    dump("dbg_cursor-" + il, reinterpret_cast<const float*>(batch_.expert_cursor),
-         plan_.n_experts);
     dump("ffn_moe_plus_shexp-" + il, batch_.moe_out + last * hidden, hidden);
     dump("ffn_shexp-" + il, batch_.shared_out + last * hidden, hidden);
     dump("shared_expert_gate-" + il, batch_.shared_scale + last, 1);
@@ -2417,9 +2401,6 @@ void CudaLayerOps::moe(LayerContext& ctx) {
       const std::string il = std::to_string(ctx.layer);
       dump("ffn_moe_logits-" + il, router_, plan_.n_experts);
       dump("ffn_moe_weights-" + il, expert_scales_, plan_.top_k);
-      dump("dbg_ids-" + il, reinterpret_cast<const float*>(expert_ids_), plan_.top_k);
-      dump("dbg_gate-" + il, expert_gate_, plan_.top_k * plan_.expert_ff);
-      dump("dbg_down-" + il, expert_down_, plan_.top_k * plan_.hidden_dim);
       // moe_out_ is already the routed sum plus the gated shared expert.
       dump("ffn_moe_plus_shexp-" + il, moe_out_, plan_.hidden_dim);
       dump("ffn_shexp-" + il, shared_out_, plan_.hidden_dim);
