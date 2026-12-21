@@ -68,26 +68,6 @@ __global__ void rmsnorm_kernel(float* out, const float* x, const float* weight,
   for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * scale * weight[i];
 }
 
-// One RMS norm per hyper-connection stream; gamma is [n_embd, hc] flat. One
-// warp per stream: the streams reduce in parallel with shuffle-only
-// reductions, no block barriers.
-__global__ void grouped_rmsnorm_kernel(float* out, const float* x, const float* gamma,
-                                       int n, int hc, float epsilon) {
-  const int warp = threadIdx.x / 32;
-  const int lane = threadIdx.x % 32;
-  for (int stream = warp; stream < hc; stream += blockDim.x / 32) {
-    const float* xs = x + static_cast<std::int64_t>(stream) * n;
-    float sum = 0.0f;
-    for (int i = lane; i < n; i += 32) sum += xs[i] * xs[i];
-    for (int offset = 16; offset > 0; offset /= 2)
-      sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    sum = __shfl_sync(0xffffffffu, sum, 0);
-    const float scale = rsqrtf(sum / static_cast<float>(n) + epsilon);
-    for (int i = lane; i < n; i += 32)
-      out[static_cast<std::int64_t>(stream) * n + i] = xs[i] * scale * gamma[stream * n + i];
-  }
-}
-
 __global__ void head_rmsnorm_kernel(float* data, const float* weight, int heads,
                                     int dim, float epsilon) {
   const int head = blockIdx.x;
@@ -597,35 +577,6 @@ __global__ void ple_conv_kernel(float* out, const float* input, float* history,
     history[j * channels + c] = history[(j + 1) * channels + c];
   if (history_len > 0) history[(history_len - 1) * channels + c] = input[c];
   out[c] = acc;
-}
-
-// Softmax routing, top-k selection, weights renormalized over the selection.
-__global__ void moe_router_kernel(const float* logits, int n_experts, int top_k,
-                                  std::uint32_t* ids, float* scales) {
-  if (threadIdx.x != 0 || blockIdx.x != 0) return;
-  extern __shared__ float scratch[];
-  float peak = -CUDART_INF_F;
-  for (int i = 0; i < n_experts; ++i) {
-    scratch[i] = logits[i];
-    peak = fmaxf(peak, logits[i]);
-  }
-  float total = 0.0f;
-  for (int i = 0; i < n_experts; ++i) total += expf(logits[i] - peak);
-  float selected = 0.0f;
-  for (int slot = 0; slot < top_k; ++slot) {
-    int best = 0;
-    float best_value = -CUDART_INF_F;
-    for (int i = 0; i < n_experts; ++i) {
-      if (scratch[i] <= best_value) continue;
-      best_value = scratch[i];
-      best = i;
-    }
-    ids[slot] = static_cast<std::uint32_t>(best);
-    scales[slot] = expf(best_value - peak) / total;
-    selected += scales[slot];
-    scratch[best] = -CUDART_INF_F;
-  }
-  for (int slot = 0; slot < top_k; ++slot) scales[slot] /= selected;
 }
 
 // Same routing, one block per token: every thread scans its experts, the
@@ -1362,7 +1313,7 @@ void CudaLayerOps::ensure_residual(std::uint32_t tokens) {
 
 void CudaLayerOps::hc_mix(const HyperConnectionPlan& hc, float* residual,
                           float* mixed, float* inject) {
-  grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
+  grouped_rmsnorm_batch_kernel<<<plan_.hc, kThreads, 0, stream_>>>(
       xn_, residual, reinterpret_cast<const float*>(device_weight(hc.norm.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc),
       plan_.rms_epsilon);
@@ -1679,10 +1630,10 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
                              cudaMemcpyHostToDevice, stream_));
   matvec(ple.key, ple_emb_, ple_key_);
   matvec(ple.value, ple_emb_, ple_value_);
-  grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
+  grouped_rmsnorm_batch_kernel<<<plan_.hc, kThreads, 0, stream_>>>(
       ple_key_, ple_key_, reinterpret_cast<const float*>(device_weight(ple.norm_key.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
-  grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
+  grouped_rmsnorm_batch_kernel<<<plan_.hc, kThreads, 0, stream_>>>(
       ple_query_, residual,
       reinterpret_cast<const float*>(device_weight(ple.norm_query.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
@@ -1693,7 +1644,7 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
   dump("ple_gated_value-" + std::to_string(plan_.ple_layer), ple_gated_, plan_.hc_dim);
   // the normalized value feeds only the convolution; the residual gets the
   // pre-norm gated value (see the reference graph)
-  grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
+  grouped_rmsnorm_batch_kernel<<<plan_.hc, kThreads, 0, stream_>>>(
       ple_conv_, ple_gated_, reinterpret_cast<const float*>(device_weight(ple.norm_conv.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
 
@@ -2271,7 +2222,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
 
 void CudaLayerOps::run_moe(const CudaMoePlan& moe, const float* x) {
   matvec(moe.router, x, router_);
-  moe_router_kernel<<<1, 1, plan_.n_experts * sizeof(float), stream_>>>(
+  moe_router_batch_kernel<<<1, kThreads, plan_.n_experts * sizeof(float), stream_>>>(
       router_, static_cast<int>(plan_.n_experts), static_cast<int>(plan_.top_k),
       expert_ids_, expert_scales_);
 
