@@ -1745,6 +1745,13 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
     head_rmsnorm_kernel<<<kv_heads, 128, 0, stream_>>>(
         k, reinterpret_cast<const float*>(device_weight(layer.attention.k_norm.tensor)),
         kv_heads, head_dim, plan_.rms_epsilon);
+    if (last) {
+      const std::string il = std::to_string(ctx.layer);
+      dump("Qcur_full-" + il, q_full, 2 * plan_.q_dim());
+      dump("Vcur-" + il, v, plan_.kv_dim());
+      dump("Qcur_normed-" + il, q, plan_.q_dim());
+      dump("Kcur_normed-" + il, k, plan_.kv_dim());
+    }
 
     const int rope_blocks = static_cast<int>((std::max(q_heads, kv_heads) *
                                               (plan_.rope_dims / 2) + 127) / 128);
@@ -1754,6 +1761,11 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
     rope_partial_kernel<<<rope_blocks, 128, 0, stream_>>>(
         k, kv_heads, head_dim, static_cast<int>(plan_.rope_dims), static_cast<int>(position),
         plan_.rope_theta);
+    if (last) {
+      const std::string il = std::to_string(ctx.layer);
+      dump("Qcur-" + il, q, plan_.q_dim());
+      dump("Kcur-" + il, k, plan_.kv_dim());
+    }
 
     head_rmsnorm_kernel<<<static_cast<int>(plan_.indexer_heads), 128, 0, stream_>>>(
         indexer_q,
@@ -1766,6 +1778,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
         indexer_q, static_cast<int>(plan_.indexer_heads),
         static_cast<int>(plan_.indexer_dim), static_cast<int>(plan_.rope_dims),
         static_cast<int>(position), plan_.rope_theta);
+    if (last) dump("indexer_q-" + std::to_string(ctx.layer), indexer_q, indexer_q_stride);
 
     append_kv(ctx.layer, ctx.seq, k, v, indexer_k, position);
 
@@ -1786,19 +1799,12 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
                       selection, layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
                       seq_len, plan_.q_heads, plan_.kv_heads, plan_.head_dim,
                       layout_.rows, attn_out, stream_);
+    if (last) dump("attn_pregate-" + std::to_string(ctx.layer), attn_out, plan_.q_dim());
     gate_attention_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
                             stream_>>>(attn_out, q_gate, q_heads * head_dim);
     if (last) {
       const std::string il = std::to_string(ctx.layer);
       const std::uint32_t n_blocks = seq_len / kIndexerBlockTokens;
-      dump("Qcur_full-" + il, q_full, 2 * plan_.q_dim());
-      dump("Vcur-" + il, v, plan_.kv_dim());
-      dump("Qcur_normed-" + il, q, plan_.q_dim());
-      dump("Kcur_normed-" + il, k, plan_.kv_dim());
-      dump("Qcur-" + il, q, plan_.q_dim());
-      dump("Kcur-" + il, k, plan_.kv_dim());
-      dump("indexer_q-" + il, indexer_q, indexer_q_stride);
-      dump("attn_pregate-" + il, attn_out, plan_.q_dim());
       dump("gate_sigmoid-" + il, q_gate, plan_.q_dim());
       dump("attn_gated-" + il, attn_out, plan_.q_dim());
       if (n_blocks > 0) {
