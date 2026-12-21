@@ -180,12 +180,12 @@ __global__ void hc_combine_batch_kernel(float* residual, const float* block_out,
   }
 }
 
-__global__ void silu_scale_batch_kernel(float* out, const float* in, float scale,
-                                        int n) {
+__global__ void silu_scale_batch_kernel(float* out, const float* in, int in_stride,
+                                        float scale, int n) {
   const int t = blockIdx.y;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  const float x = in[static_cast<std::int64_t>(t) * n + i] * scale;
+  const float x = in[static_cast<std::int64_t>(t) * in_stride + i] * scale;
   out[static_cast<std::int64_t>(t) * n + i] = x / (1.0f + expf(-x));
 }
 
@@ -790,6 +790,11 @@ class CudaLayerOps final : public LayerOps {
   void hc_combine_batch(std::uint32_t tokens);
   void ple_mix_batch(SeqId seq, std::span<const TokenId> tokens,
                      const CudaPlePlan& ple);
+  std::uint64_t lo_inject_stride() const {
+    return std::max<std::uint64_t>(
+        plan_.hc_low_rank + plan_.hc,
+        2 * static_cast<std::uint64_t>(plan_.value_heads));
+  }
 
   CudaModelPlan plan_;
   GdnStatePool& state_pool_;
@@ -1087,7 +1092,7 @@ void CudaLayerOps::ensure_batch(std::uint32_t tokens) {
   const std::uint64_t ple_emb = static_cast<std::uint64_t>(plan_.ple_head_dim) * plan_.ple_heads;
 
   const std::uint64_t counts[] = {
-      hidden, hidden, hc_dim, std::max(hc_lr + hc, 2 * static_cast<std::uint64_t>(plan_.value_heads)),
+      hidden, hidden, hc_dim, lo_inject_stride(),
       hc_lr, hc_dim, hc, qkv_total, plan_.conv_channels, plan_.value_heads,
       plan_.value_heads, value_dim, 2 * q_dim, q_dim, q_dim, kv_dim, kv_dim,
       indexer_q, plan_.indexer_dim, q_dim, router, plan_.top_k, plan_.top_k,
@@ -1158,7 +1163,8 @@ void CudaLayerOps::hc_mix_batch(const HyperConnectionPlan& hc, std::uint32_t tok
   matmul(hc.down_inject, batch_.xn, batch_.lo_inject, tokens);
   silu_scale_batch_kernel<<<dim3((hc_lr + kThreads - 1) / kThreads, tokens), kThreads, 0,
                             stream_>>>(
-      batch_.lo, batch_.lo_inject, 1.0f / static_cast<float>(streams), static_cast<int>(hc_lr));
+      batch_.lo, batch_.lo_inject, static_cast<int>(lo_inject_stride()),
+      1.0f / static_cast<float>(streams), static_cast<int>(hc_lr));
   matmul(hc.up, batch_.lo, batch_.hc_gate, tokens);
   hc_finalize_batch_kernel<<<dim3((hidden + kThreads - 1) / kThreads, tokens), kThreads, 0,
                              stream_>>>(
@@ -1514,9 +1520,7 @@ void CudaLayerOps::gdn_layer_prefill(LayerContext& ctx) {
     float* gate = batch_.gdn_gate + static_cast<std::int64_t>(t) * heads;
     float* beta = batch_.gdn_beta + static_cast<std::int64_t>(t) * heads;
     float* gdn_out = batch_.gdn_out + static_cast<std::int64_t>(t) * value_dim;
-    float* beta_alpha =
-        batch_.lo_inject + static_cast<std::int64_t>(t) * std::max<std::uint64_t>(
-                               plan_.hc_low_rank + plan_.hc, 2 * plan_.value_heads);
+    float* beta_alpha = batch_.lo_inject + static_cast<std::int64_t>(t) * lo_inject_stride();
 
     gdn_gates_kernel<<<(heads + 31) / 32, 32, 0, stream_>>>(
         reinterpret_cast<const float*>(device_weight(layer.gdn.a.tensor)),
