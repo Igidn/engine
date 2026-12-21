@@ -37,23 +37,44 @@ __global__ void matvec_kernel(const Block* weights, const float* x, float* y,
   float sum1 = 0.0f;
   float sum2 = 0.0f;
   float sum3 = 0.0f;
-  int element = lane;
-  // Four independent accumulators: the dequant chain is long and the FMA
-  // dependency would otherwise serialize each thread's iterations.
-  for (; element + 3 * kThreadsPerRow < cols; element += 4 * kThreadsPerRow) {
-    sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
-    sum1 += x[element + kThreadsPerRow] *
-            block_element(row_weights[(element + kThreadsPerRow) / kElements],
-                          (element + kThreadsPerRow) % kElements);
-    sum2 += x[element + 2 * kThreadsPerRow] *
-            block_element(row_weights[(element + 2 * kThreadsPerRow) / kElements],
-                          (element + 2 * kThreadsPerRow) % kElements);
-    sum3 += x[element + 3 * kThreadsPerRow] *
-            block_element(row_weights[(element + 3 * kThreadsPerRow) / kElements],
-                          (element + 3 * kThreadsPerRow) % kElements);
+  if constexpr (kThreadsPerRow >= kElements) {
+    // Every thread keeps a fixed offset inside a block (`within`), so the
+    // header decode only depends on loop-invariant indices. The visited
+    // elements and their accumulation order are identical to the strided
+    // element loop, which keeps the output bit-exact.
+    constexpr int kBlockStep = kThreadsPerRow / kElements;
+    const int within = lane % kElements;
+    int block = lane / kElements;
+    for (; block + 3 * kBlockStep < blocks_per_row; block += 4 * kBlockStep) {
+      sum0 += x[block * kElements + within] * block_element(row_weights[block], within);
+      sum1 += x[(block + kBlockStep) * kElements + within] *
+              block_element(row_weights[block + kBlockStep], within);
+      sum2 += x[(block + 2 * kBlockStep) * kElements + within] *
+              block_element(row_weights[block + 2 * kBlockStep], within);
+      sum3 += x[(block + 3 * kBlockStep) * kElements + within] *
+              block_element(row_weights[block + 3 * kBlockStep], within);
+    }
+    for (; block < blocks_per_row; block += kBlockStep)
+      sum0 += x[block * kElements + within] * block_element(row_weights[block], within);
+  } else {
+    int element = lane;
+    // Four independent accumulators: the dequant chain is long and the FMA
+    // dependency would otherwise serialize each thread's iterations.
+    for (; element + 3 * kThreadsPerRow < cols; element += 4 * kThreadsPerRow) {
+      sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
+      sum1 += x[element + kThreadsPerRow] *
+              block_element(row_weights[(element + kThreadsPerRow) / kElements],
+                            (element + kThreadsPerRow) % kElements);
+      sum2 += x[element + 2 * kThreadsPerRow] *
+              block_element(row_weights[(element + 2 * kThreadsPerRow) / kElements],
+                            (element + 2 * kThreadsPerRow) % kElements);
+      sum3 += x[element + 3 * kThreadsPerRow] *
+              block_element(row_weights[(element + 3 * kThreadsPerRow) / kElements],
+                            (element + 3 * kThreadsPerRow) % kElements);
+    }
+    for (; element < cols; element += kThreadsPerRow)
+      sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
   }
-  for (; element < cols; element += kThreadsPerRow)
-    sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
   float sum = (sum0 + sum1) + (sum2 + sum3);
 
   if constexpr (kThreadsPerRow <= 32) {

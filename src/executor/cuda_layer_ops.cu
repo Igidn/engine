@@ -657,15 +657,25 @@ __global__ void moe_router_batch_kernel(const float* logits, int n_experts, int 
 }
 
 // One quantized weight row dotted with x, reduced across the block. Same
-// arithmetic order as the GEMV kernel in quant_gemv.cu; the scratch lives in
-// the caller so several rows can run back to back in one block.
+// arithmetic order as the GEMV kernel in quant_gemv.cu (each thread keeps a
+// fixed offset inside a block, so the header decode is loop-invariant); the
+// scratch lives in the caller so several rows can run back to back in one block.
 template <typename Block>
 __device__ float row_dot(const Block* row_weights, const float* x, int cols,
                          float* scratch) {
   constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  const int blocks_per_row = cols / kElements;
   float sum = 0.0f;
-  for (int element = threadIdx.x; element < cols; element += blockDim.x)
-    sum += x[element] * block_element(row_weights[element / kElements], element % kElements);
+  if constexpr (kThreads >= kElements) {
+    constexpr int kBlockStep = kThreads / kElements;
+    const int within = threadIdx.x % kElements;
+    for (int block = threadIdx.x / kElements; block < blocks_per_row;
+         block += kBlockStep)
+      sum += x[block * kElements + within] * block_element(row_weights[block], within);
+  } else {
+    for (int element = threadIdx.x; element < cols; element += blockDim.x)
+      sum += x[element] * block_element(row_weights[element / kElements], element % kElements);
+  }
   scratch[threadIdx.x] = sum;
   __syncthreads();
   for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
