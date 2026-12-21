@@ -1286,11 +1286,17 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
 
     matvec(layer.attention.indexer_q_proj, mixed_, indexer_q_);
     matvec(layer.attention.indexer_k_proj, mixed_, indexer_k_);
+    if (t + 1 == ctx.tokens.size())
+      dump("indexer_k_raw-" + std::to_string(ctx.layer), indexer_k_,
+           plan_.indexer_dim);
     head_rmsnorm_kernel<<<static_cast<int>(plan_.indexer_heads), 128, 0, stream_>>>(
         indexer_q_,
         reinterpret_cast<const float*>(device_weight(layer.attention.indexer_q_norm.tensor)),
         static_cast<int>(plan_.indexer_heads), static_cast<int>(plan_.indexer_dim),
         plan_.rms_epsilon);
+    if (t + 1 == ctx.tokens.size())
+      dump("indexer_q_normed-" + std::to_string(ctx.layer), indexer_q_,
+           static_cast<std::size_t>(plan_.indexer_heads) * plan_.indexer_dim);
     const int indexer_rope_blocks = static_cast<int>(
         (plan_.indexer_heads * (plan_.rope_dims / 2) + 127) / 128);
     rope_partial_kernel<<<indexer_rope_blocks, 128, 0, stream_>>>(
