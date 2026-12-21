@@ -790,7 +790,7 @@ class CudaLayerOps final : public LayerOps {
   void moe_prefill(LayerContext& ctx);
   void ensure_batch(std::uint32_t tokens);
   void hc_mix_batch(const HyperConnectionPlan& hc, std::uint32_t tokens);
-  void hc_combine_batch(std::uint32_t tokens);
+  void hc_combine_batch(std::uint32_t tokens, const float* block_out);
   void ple_mix_batch(SeqId seq, std::span<const TokenId> tokens,
                      const CudaPlePlan& ple);
   std::uint64_t lo_inject_stride() const {
@@ -1175,10 +1175,10 @@ void CudaLayerOps::hc_mix_batch(const HyperConnectionPlan& hc, std::uint32_t tok
       static_cast<int>(hidden), static_cast<int>(streams), static_cast<int>(hc_lr));
 }
 
-void CudaLayerOps::hc_combine_batch(std::uint32_t tokens) {
+void CudaLayerOps::hc_combine_batch(std::uint32_t tokens, const float* block_out) {
   const std::uint32_t hidden = plan_.hidden_dim;
   hc_combine_batch_kernel<<<dim3((hidden + kThreads - 1) / kThreads, tokens), kThreads, 0,
-                            stream_>>>(residual_, batch_.block_out, batch_.inject,
+                            stream_>>>(residual_, block_out, batch_.inject,
                                        static_cast<int>(hidden), static_cast<int>(plan_.hc));
 }
 
@@ -1582,7 +1582,7 @@ void CudaLayerOps::gdn_layer_prefill(LayerContext& ctx) {
          batch_.block_out + static_cast<std::int64_t>(count - 1) * plan_.hidden_dim,
          plan_.hidden_dim);
   }
-  hc_combine_batch(count);
+  hc_combine_batch(count, batch_.block_out);
 }
 
 void CudaLayerOps::gdn_layer(LayerContext& ctx) {
@@ -1815,7 +1815,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
     dump("attn_output-" + std::to_string(ctx.layer),
          batch_.block_out + static_cast<std::int64_t>(count - 1) * plan_.hidden_dim,
          plan_.hidden_dim);
-  hc_combine_batch(count);
+  hc_combine_batch(count, batch_.block_out);
   return selections;
 }
 
@@ -2034,7 +2034,7 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
                                        batch_.expert_scales, batch_.shared_out,
                                        batch_.shared_scale, static_cast<int>(hidden),
                                        static_cast<int>(top_k));
-  hc_combine_batch(count);
+  hc_combine_batch(count, batch_.moe_out);
 
   if (debug_once_) {
     const std::string il = std::to_string(ctx.layer);
