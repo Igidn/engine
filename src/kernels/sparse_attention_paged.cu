@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -58,12 +59,12 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
                                          const float* gpu_pool, const float* host_pool,
                                          std::uint64_t block_floats, int seq_len,
                                          int q_heads, int kv_heads, int head_dim,
-                                         float* out) {
+                                         int row_floats, float* out) {
   const int head = blockIdx.x;
   const int group = q_heads / kv_heads;
   const int kv_head = head / group;
   const int kv_row = kv_heads * head_dim;
-  const int token_floats = 2 * kv_row;
+  const int token_floats = row_floats;
 
   __shared__ int token_ids[kMaxAttended];
   __shared__ float scores[kMaxAttended];
@@ -128,8 +129,8 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
                        const IndexerSelection& selection, const float* gpu_pool,
                        const float* host_pool, std::uint64_t block_bytes,
                        std::uint32_t seq_len, std::uint32_t q_heads,
-                       std::uint32_t kv_heads, std::uint32_t head_dim, float* out,
-                       void* stream) {
+                       std::uint32_t kv_heads, std::uint32_t head_dim,
+                       std::uint32_t row_floats, float* out, void* stream) {
   if (seq_len == 0 || q_heads == 0 || head_dim == 0) return;
   if (q == nullptr || table == nullptr || gpu_pool == nullptr || out == nullptr)
     throw std::invalid_argument("paged_sparse_attn: null buffer");
@@ -139,8 +140,15 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
     throw std::invalid_argument("paged_sparse_attn: q_heads must be a multiple of kv_heads");
   if (block_bytes % sizeof(float) != 0)
     throw std::invalid_argument("paged_sparse_attn: block bytes not float aligned");
+  if (row_floats < 2 * kv_heads * head_dim)
+    throw std::invalid_argument("paged_sparse_attn: row smaller than its k/v pair");
+  if (block_bytes < static_cast<std::uint64_t>(kPhysicalBlockTokens) * row_floats *
+                         sizeof(float))
+    throw std::invalid_argument("paged_sparse_attn: block smaller than its token rows");
   if (static_cast<std::uint64_t>(table_len) * kPhysicalBlockTokens < seq_len)
     throw std::invalid_argument("paged_sparse_attn: block table does not cover the sequence");
+  if (selection.block_ids.size() > kTopIndexerBlocks)
+    throw std::invalid_argument("paged_sparse_attn: selection exceeds the block contract");
 
   const auto cuda_stream = static_cast<cudaStream_t>(stream);
   if (cudaMemcpyAsync(table_device, table, table_len * sizeof(BlockTableEntry),
@@ -154,13 +162,15 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
   params.partial_block = selection.partial_block == kInvalidIndexerBlock
                              ? -1
                              : static_cast<int>(selection.partial_block);
-  for (std::size_t i = 0; i < selection.block_ids.size(); ++i)
-    params.block_ids[i] = static_cast<int>(selection.block_ids[i]);
+  std::vector<IndexerBlockId> ordered = selection.block_ids;
+  std::sort(ordered.begin(), ordered.end());
+  for (std::size_t i = 0; i < ordered.size(); ++i)
+    params.block_ids[i] = static_cast<int>(ordered[i]);
 
   paged_sparse_attn_kernel<<<q_heads, kThreads, 0, cuda_stream>>>(
       q, table_device, params, gpu_pool, host_pool, block_bytes / sizeof(float),
       static_cast<int>(seq_len), static_cast<int>(q_heads), static_cast<int>(kv_heads),
-      static_cast<int>(head_dim), out);
+      static_cast<int>(head_dim), static_cast<int>(row_floats), out);
 }
 
 }  // namespace engine

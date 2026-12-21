@@ -2,8 +2,9 @@
 
 // Sparse attention over a block-table addressed KV pool. A physical block
 // holds kPhysicalBlockTokens tokens of one QSA layer, each token row laid out
-// as k [kv_heads][head_dim] followed by v [kv_heads][head_dim]. Blocks live in
-// the GPU pool or in the (mapped) host tier; the block table says which.
+// as k [kv_heads][head_dim], v [kv_heads][head_dim], then the layer's raw
+// indexer key; row_floats is the full row stride. Blocks live in the GPU pool
+// or in the (mapped) host tier; the block table says which.
 
 #include <cstdint>
 #include <span>
@@ -23,11 +24,13 @@ inline std::vector<float> paged_sparse_attn_reference(
     const float* q, std::span<const BlockTableEntry> table,
     const IndexerSelection& selection, const float* gpu_pool,
     const float* host_pool, std::uint64_t block_bytes, std::uint32_t seq_len,
-    std::uint32_t q_heads, std::uint32_t kv_heads, std::uint32_t head_dim) {
+    std::uint32_t q_heads, std::uint32_t kv_heads, std::uint32_t head_dim,
+    std::uint32_t row_floats) {
   if (block_bytes % sizeof(float) != 0)
     throw std::invalid_argument("paged_sparse_attn: block bytes not float aligned");
-  const std::uint64_t row_floats =
-      static_cast<std::uint64_t>(2) * kv_heads * head_dim;
+  const std::uint64_t kv_row = static_cast<std::uint64_t>(kv_heads) * head_dim;
+  if (row_floats < 2 * kv_row)
+    throw std::invalid_argument("paged_sparse_attn: row smaller than its k/v pair");
   if (block_bytes < static_cast<std::uint64_t>(kPhysicalBlockTokens) * row_floats *
                          sizeof(float))
     throw std::invalid_argument("paged_sparse_attn: block smaller than its token rows");
@@ -35,7 +38,6 @@ inline std::vector<float> paged_sparse_attn_reference(
   std::vector<float> k(static_cast<std::size_t>(seq_len) * kv_heads * head_dim, 0.0f);
   std::vector<float> v(k.size(), 0.0f);
   const std::uint64_t block_floats = block_bytes / sizeof(float);
-  const std::uint64_t kv_row = static_cast<std::uint64_t>(kv_heads) * head_dim;
   for (std::uint32_t token = 0; token < seq_len; ++token) {
     const std::uint64_t logical = token / kPhysicalBlockTokens;
     if (logical >= table.size())
@@ -66,7 +68,7 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
                        const IndexerSelection& selection, const float* gpu_pool,
                        const float* host_pool, std::uint64_t block_bytes,
                        std::uint32_t seq_len, std::uint32_t q_heads,
-                       std::uint32_t kv_heads, std::uint32_t head_dim, float* out,
-                       void* stream);
+                       std::uint32_t kv_heads, std::uint32_t head_dim,
+                       std::uint32_t row_floats, float* out, void* stream);
 
 }  // namespace engine

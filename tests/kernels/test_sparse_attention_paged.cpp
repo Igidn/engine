@@ -25,15 +25,19 @@ constexpr std::uint32_t kQHeads = 1;
 
 struct Fixture {
     std::uint32_t seq_len;
-    std::uint64_t row_floats = 2 * kKvHeads * kHeadDim;
-    std::uint64_t block_floats = engine::kPhysicalBlockTokens * row_floats;
-    std::uint64_t block_bytes = block_floats * sizeof(float);
+    std::uint64_t row_floats;
+    std::uint64_t block_floats;
+    std::uint64_t block_bytes;
     std::vector<float> pool;
     std::vector<float> k;
     std::vector<float> v;
     std::vector<engine::BlockTableEntry> table;
 
-    explicit Fixture(std::uint32_t tokens) : seq_len(tokens) {
+    explicit Fixture(std::uint32_t tokens, std::uint64_t trailing_floats = 0)
+        : seq_len(tokens),
+          row_floats(2 * kKvHeads * kHeadDim + trailing_floats),
+          block_floats(engine::kPhysicalBlockTokens * row_floats),
+          block_bytes(block_floats * sizeof(float)) {
         const std::uint64_t blocks =
             (tokens + engine::kPhysicalBlockTokens - 1) / engine::kPhysicalBlockTokens;
         pool.assign(block_floats * blocks, 0.0f);
@@ -51,6 +55,8 @@ struct Fixture {
                 k[token * kKvHeads * kHeadDim + d] = key;
                 v[token * kKvHeads * kHeadDim + d] = value;
             }
+            for (std::uint64_t t = 2 * kKvHeads * kHeadDim; t < row_floats; ++t)
+                row[t] = 1000.0f + static_cast<float>(t);
         }
         for (std::uint64_t block = 0; block < blocks; ++block) {
             engine::BlockTableEntry entry;
@@ -80,11 +86,26 @@ void test_matches_contiguous() {
 
     const std::vector<float> paged = engine::paged_sparse_attn_reference(
         q.data(), fixture.table, selection, fixture.pool.data(), fixture.pool.data(),
-        fixture.block_bytes, fixture.seq_len, kQHeads, kKvHeads, kHeadDim);
+        fixture.block_bytes, fixture.seq_len, kQHeads, kKvHeads, kHeadDim, fixture.row_floats);
     const std::vector<float> contiguous = engine::sparse_attn_contiguous_reference(
         q.data(), fixture.k.data(), fixture.v.data(), selection, fixture.seq_len,
         kQHeads, kKvHeads, kHeadDim);
     CHECK(paged.size() == contiguous.size());
+    CHECK(paged == contiguous);
+}
+
+void test_wide_rows_keep_kv_in_place() {
+    Fixture fixture(70, 5);
+    const std::vector<float> q{1.0f, 0.5f};
+    const auto selection = selection_for(fixture.seq_len);
+
+    const std::vector<float> paged = engine::paged_sparse_attn_reference(
+        q.data(), fixture.table, selection, fixture.pool.data(), nullptr,
+        fixture.block_bytes, fixture.seq_len, kQHeads, kKvHeads, kHeadDim,
+        fixture.row_floats);
+    const std::vector<float> contiguous = engine::sparse_attn_contiguous_reference(
+        q.data(), fixture.k.data(), fixture.v.data(), selection, fixture.seq_len,
+        kQHeads, kKvHeads, kHeadDim);
     CHECK(paged == contiguous);
 }
 
@@ -96,12 +117,12 @@ void test_host_tier_reads_the_same_bytes() {
 
     const std::vector<float> from_gpu = engine::paged_sparse_attn_reference(
         q.data(), fixture.table, selection, fixture.pool.data(), nullptr,
-        fixture.block_bytes, fixture.seq_len, kQHeads, kKvHeads, kHeadDim);
+        fixture.block_bytes, fixture.seq_len, kQHeads, kKvHeads, kHeadDim, fixture.row_floats);
 
     fixture.table[0].tier = engine::BlockTier::Host;
     const std::vector<float> from_host = engine::paged_sparse_attn_reference(
         q.data(), fixture.table, selection, fixture.pool.data(), host_pool.data(),
-        fixture.block_bytes, fixture.seq_len, kQHeads, kKvHeads, kHeadDim);
+        fixture.block_bytes, fixture.seq_len, kQHeads, kKvHeads, kHeadDim, fixture.row_floats);
     CHECK(from_gpu == from_host);
 }
 
@@ -119,7 +140,7 @@ void test_errors() {
             engine::paged_sparse_attn_reference(q.data(), table, selection,
                                                 fixture.pool.data(), nullptr,
                                                 fixture.block_bytes, fixture.seq_len,
-                                                kQHeads, kKvHeads, kHeadDim);
+                                                kQHeads, kKvHeads, kHeadDim, fixture.row_floats);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -132,7 +153,7 @@ void test_errors() {
             engine::paged_sparse_attn_reference(q.data(), empty, selection,
                                                 fixture.pool.data(), nullptr,
                                                 fixture.block_bytes, fixture.seq_len,
-                                                kQHeads, kKvHeads, kHeadDim);
+                                                kQHeads, kKvHeads, kHeadDim, fixture.row_floats);
         } catch (const std::out_of_range&) {
             threw = true;
         }
@@ -144,7 +165,7 @@ void test_errors() {
             engine::paged_sparse_attn_reference(q.data(), fixture.table, selection,
                                                 fixture.pool.data(), nullptr, 3,
                                                 fixture.seq_len, kQHeads, kKvHeads,
-                                                kHeadDim);
+                                                kHeadDim, fixture.row_floats);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -156,7 +177,7 @@ void test_errors() {
             engine::paged_sparse_attn_reference(q.data(), fixture.table, selection,
                                                 fixture.pool.data(), nullptr, 16,
                                                 fixture.seq_len, kQHeads, kKvHeads,
-                                                kHeadDim);
+                                                kHeadDim, fixture.row_floats);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -168,7 +189,7 @@ void test_errors() {
             engine::paged_sparse_attn_reference(q.data(), fixture.table, selection,
                                                 nullptr, fixture.pool.data(),
                                                 fixture.block_bytes, fixture.seq_len,
-                                                kQHeads, kKvHeads, kHeadDim);
+                                                kQHeads, kKvHeads, kHeadDim, fixture.row_floats);
         } catch (const std::invalid_argument&) {
             threw = true;
         }
@@ -180,6 +201,7 @@ void test_errors() {
 
 int main() {
     test_matches_contiguous();
+    test_wide_rows_keep_kv_in_place();
     test_host_tier_reads_the_same_bytes();
     test_errors();
     if (failures != 0) {

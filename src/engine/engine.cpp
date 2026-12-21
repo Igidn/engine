@@ -33,9 +33,11 @@ constexpr std::uint32_t kMaxSequences = 8;
 constexpr std::uint32_t kStateAlignment = 256;
 
 // One physical KV block holds kPhysicalBlockTokens tokens of one QSA layer,
-// each token row being k then v (kv_heads * head_dim floats each) in fp32.
+// each token row being k then v (kv_heads * head_dim floats each) followed by
+// the layer's raw indexer key, in fp32.
 std::uint64_t kv_block_bytes_for(const ModelDesc& desc) {
-  const std::uint64_t row_floats = 2ULL * desc.kv_heads * desc.head_dim;
+  const std::uint64_t row_floats =
+      2ULL * desc.kv_heads * desc.head_dim + desc.indexer.dim;
   return static_cast<std::uint64_t>(kPhysicalBlockTokens) * row_floats * sizeof(float);
 }
 
