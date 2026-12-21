@@ -657,15 +657,18 @@ __global__ void moe_router_batch_kernel(const float* logits, int n_experts, int 
 }
 
 // One quantized weight row dotted with x, reduced across the block. Same
-// arithmetic order as the GEMV kernel in quant_gemv.cu; the scratch lives in
-// the caller so several rows can run back to back in one block.
+// arithmetic family as the GEMV kernel in quant_gemv.cu (32-element chunks
+// with the block header hoisted); the scratch lives in the caller so several
+// rows can run back to back in one block.
 template <typename Block>
 __device__ float row_dot(const Block* row_weights, const float* x, int cols,
                          float* scratch) {
-  constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  using Chunk = ChunkDot<Block>;
+  const int chunks = cols / Chunk::kChunk;
   float sum = 0.0f;
-  for (int element = threadIdx.x; element < cols; element += blockDim.x)
-    sum += x[element] * block_element(row_weights[element / kElements], element % kElements);
+  for (int c = threadIdx.x; c < chunks; c += blockDim.x)
+    sum += Chunk::dot(row_weights[c / Chunk::kChunksPerBlock],
+                      c % Chunk::kChunksPerBlock, x + c * Chunk::kChunk);
   scratch[threadIdx.x] = sum;
   __syncthreads();
   for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {

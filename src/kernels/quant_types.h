@@ -530,6 +530,171 @@ ENGINE_HD void dequantize_block_row(const Block* blocks, float* out, int element
   }
 }
 
+// ------------------------------------------------------- chunked dot product
+
+// A 32-element chunk of one quant block: the block header (scale, min, grid
+// entry) is decoded once per chunk instead of once per element, and the chunk's
+// weight bytes are one contiguous run. `dot(block, chunk, x)` returns
+// sum_i x[i] * dequant(block, chunk * 32 + i).
+constexpr int kChunkElements = 32;
+
+template <typename Block>
+struct ChunkDot {
+  static constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  static constexpr int kChunk = kElements < kChunkElements ? kElements : kChunkElements;
+  static constexpr int kChunksPerBlock = kElements / kChunk;
+  ENGINE_HD static float dot(const Block& block, int chunk, const float* x) {
+    float sum = 0.0f;
+    for (int i = 0; i < kChunk; ++i)
+      sum += x[i] * block_element(block, chunk * kChunk + i);
+    return sum;
+  }
+};
+
+// 32 elements packed as 16 bytes: qs[i]'s low nibble is element i, its high
+// nibble element i + 16. `offset` is added to every nibble (Q4_0 uses -8).
+ENGINE_HD inline float nibble_pair_dot(const std::uint8_t* qs, const float* x,
+                                      int offset) {
+  float sum = 0.0f;
+  for (int i = 0; i < 16; ++i) {
+    const std::uint8_t q = qs[i];
+    sum += x[i] * static_cast<float>(static_cast<int>(q & 0x0F) + offset) +
+           x[i + 16] * static_cast<float>(static_cast<int>(q >> 4) + offset);
+  }
+  return sum;
+}
+
+template <>
+struct ChunkDot<BlockQ4_0> {
+  static constexpr int kChunk = 32;
+  static constexpr int kChunksPerBlock = 1;
+  ENGINE_HD static float dot(const BlockQ4_0& block, int, const float* x) {
+    return half_to_float(block.d) * nibble_pair_dot(block.qs, x, -8);
+  }
+};
+
+template <>
+struct ChunkDot<BlockQ8_0> {
+  static constexpr int kChunk = 32;
+  static constexpr int kChunksPerBlock = 1;
+  ENGINE_HD static float dot(const BlockQ8_0& block, int, const float* x) {
+    float sum = 0.0f;
+    for (int i = 0; i < 32; ++i) sum += x[i] * static_cast<float>(block.qs[i]);
+    return half_to_float(block.d) * sum;
+  }
+};
+
+template <>
+struct ChunkDot<BlockIQ4Nl> {
+  static constexpr int kChunk = 32;
+  static constexpr int kChunksPerBlock = 1;
+  ENGINE_HD static float dot(const BlockIQ4Nl& block, int, const float* x) {
+    const std::uint8_t* qs = block.qs;
+    float sum = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+      const std::uint8_t q = qs[i];
+      sum += x[i] * static_cast<float>(iq4nl_value(q & 0x0F)) +
+             x[i + 16] * static_cast<float>(iq4nl_value(q >> 4));
+    }
+    return half_to_float(block.d) * sum;
+  }
+};
+
+template <>
+struct ChunkDot<BlockIQ4Xs> {
+  static constexpr int kChunk = 32;
+  static constexpr int kChunksPerBlock = 8;
+  ENGINE_HD static float dot(const BlockIQ4Xs& block, int chunk, const float* x) {
+    const int scale = ((block.scales_l[chunk / 2] >> (4 * (chunk % 2))) & 0xF) |
+                      ((static_cast<int>(block.scales_h >> (2 * chunk)) & 3) << 4);
+    const float d = half_to_float(block.d) * static_cast<float>(scale - 32);
+    const std::uint8_t* qs = block.qs + 16 * chunk;
+    float sum = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+      const std::uint8_t q = qs[i];
+      sum += x[i] * static_cast<float>(iq4nl_value(q & 0x0F)) +
+             x[i + 16] * static_cast<float>(iq4nl_value(q >> 4));
+    }
+    return d * sum;
+  }
+};
+
+// One 8-element grid group of the IQ2/IQ3 codebooks: entry is the packed
+// magnitudes, signs the sign mask.
+ENGINE_HD inline float grid_group_dot(std::uint64_t entry, std::uint8_t signs,
+                                      const float* x) {
+  float sum = 0.0f;
+  for (int j = 0; j < 8; ++j) {
+    const float magnitude = static_cast<float>((entry >> (8 * j)) & 0xFF);
+    sum += x[j] * ((signs & quant_tables::kmask_iq2xs[j]) ? -magnitude : magnitude);
+  }
+  return sum;
+}
+
+template <>
+struct ChunkDot<BlockIQ2Xxs> {
+  static constexpr int kChunk = 32;
+  static constexpr int kChunksPerBlock = 8;
+  ENGINE_HD static float dot(const BlockIQ2Xxs& block, int chunk, const float* x) {
+    const std::uint16_t* q2 = block.qs + 4 * chunk;
+    const std::uint32_t aux32 = static_cast<std::uint32_t>(q2[2]) |
+                                (static_cast<std::uint32_t>(q2[3]) << 16);
+    const float d =
+        half_to_float(block.d) * (0.5f + static_cast<float>(aux32 >> 28)) * 0.25f;
+    const std::uint8_t* aux8 = reinterpret_cast<const std::uint8_t*>(q2);
+    float sum = 0.0f;
+    for (int il = 0; il < 4; ++il) {
+      sum += grid_group_dot(quant_tables::iq2xxs_grid[aux8[il]],
+                            quant_tables::ksigns_iq2xs[(aux32 >> (7 * il)) & 127],
+                            x + 8 * il);
+    }
+    return d * sum;
+  }
+};
+
+template <>
+struct ChunkDot<BlockIQ2Xs> {
+  static constexpr int kChunk = 32;
+  static constexpr int kChunksPerBlock = 8;
+  ENGINE_HD static float dot(const BlockIQ2Xs& block, int chunk, const float* x) {
+    const float base = half_to_float(block.d) * 0.25f;
+    float sum = 0.0f;
+    for (int pair = 0; pair < 2; ++pair) {
+      const float d = base * (0.5f + static_cast<float>((block.scales[chunk] >> (4 * pair)) & 0xF));
+      for (int k = 0; k < 2; ++k) {
+        const int il = 2 * pair + k;
+        const std::uint16_t q = block.qs[4 * chunk + il];
+        sum += d * grid_group_dot(quant_tables::iq2xs_grid[q & 511],
+                                  static_cast<std::uint8_t>(q >> 9), x + 8 * il);
+      }
+    }
+    return sum;
+  }
+};
+
+template <>
+struct ChunkDot<BlockIQ2S> {
+  static constexpr int kChunk = 32;
+  static constexpr int kChunksPerBlock = 8;
+  ENGINE_HD static float dot(const BlockIQ2S& block, int chunk, const float* x) {
+    const float base = half_to_float(block.d) * 0.25f;
+    float sum = 0.0f;
+    for (int pair = 0; pair < 2; ++pair) {
+      const float d = base * (0.5f + static_cast<float>((block.scales[chunk] >> (4 * pair)) & 0xF));
+      for (int k = 0; k < 2; ++k) {
+        const int il = 2 * pair + k;
+        const std::uint32_t grid_index =
+            block.qs[4 * chunk + il] |
+            ((static_cast<std::uint32_t>(block.qh[chunk]) << (8 - 2 * il)) & 0x300);
+        sum += d * grid_group_dot(quant_tables::iq2s_grid[grid_index],
+                                  block.qs[32 + 4 * chunk + il], x + 8 * il);
+      }
+    }
+    return sum;
+  }
+};
+
+
 // ------------------------------------------------------------- tables
 
 struct QuantTypeInfo {

@@ -123,21 +123,25 @@ void run_case(engine::KvDtype dtype, const Geometry& geometry,
     float* device_q = nullptr;
     float* device_out = nullptr;
     float* device_scratch = nullptr;
+    std::uint8_t* device_pool = nullptr;
     engine::BlockTableEntry* device_table = nullptr;
     const std::uint64_t scratch_floats = engine::paged_sparse_attn_scratch_floats(
         geometry.q_heads, geometry.kv_heads, geometry.head_dim);
     CUDA_CHECK(cudaMalloc(&device_q, q.size() * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&device_out, q.size() * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&device_scratch, scratch_floats * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&device_pool, fixture.pool.size()));
     CUDA_CHECK(cudaMalloc(&device_table,
                           fixture.table.size() * sizeof(engine::BlockTableEntry)));
     CUDA_CHECK(cudaMemcpy(device_q, q.data(), q.size() * sizeof(float),
+                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(device_pool, fixture.pool.data(), fixture.pool.size(),
                           cudaMemcpyHostToDevice));
 
     engine::paged_sparse_attn(
         device_q, fixture.table.data(), device_table,
         static_cast<std::uint32_t>(fixture.table.size()), selection,
-        fixture.pool.data(), nullptr, fixture.block_bytes, fixture.seq_len,
+        device_pool, nullptr, fixture.block_bytes, fixture.seq_len,
         geometry.q_heads, geometry.kv_heads, geometry.head_dim, fixture.rows,
         device_scratch, device_out, nullptr);
     std::vector<float> device_result(q.size());
@@ -159,6 +163,7 @@ void run_case(engine::KvDtype dtype, const Geometry& geometry,
     cudaFree(device_q);
     cudaFree(device_out);
     cudaFree(device_scratch);
+    cudaFree(device_pool);
     cudaFree(device_table);
 }
 
