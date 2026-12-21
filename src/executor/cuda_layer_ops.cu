@@ -766,6 +766,8 @@ class CudaLayerOps final : public LayerOps {
   void matvec(const WeightBinding& weight, const float* x, float* y);
   void matmul(const WeightBinding& weight, const float* x, float* y,
               std::uint32_t tokens);
+  void matmul(const WeightBinding& weight, const float* x, float* y,
+              std::uint32_t tokens, std::uint64_t y_stride);
   void embed(TokenId token, float* out);
   void seed_residual(std::span<const TokenId> tokens);
   void append_kv(LayerId layer, Sequence& seq, const float* k, const float* v,
@@ -1201,6 +1203,12 @@ void CudaLayerOps::matmul(const WeightBinding& weight, const float* x, float* y,
                 weight.rows, weight.cols, tokens, stream_);
 }
 
+void CudaLayerOps::matmul(const WeightBinding& weight, const float* x, float* y,
+                          std::uint32_t tokens, std::uint64_t y_stride) {
+  launch_matmul(weight.tensor->quant_type, device_weight(weight.tensor), x, y,
+                weight.rows, weight.cols, tokens, y_stride, stream_);
+}
+
 void CudaLayerOps::embed(TokenId token, float* out) {
   if (token < 0 || static_cast<std::uint64_t>(token) >= plan_.token_embd.rows)
     throw std::out_of_range("cuda backend: token id out of range");
@@ -1510,7 +1518,7 @@ void CudaLayerOps::gdn_layer_prefill(LayerContext& ctx) {
     dump("hc_mixed-" + il, batch_.mixed + last * plan_.hidden_dim, plan_.hidden_dim);
   }
   matmul(layer.gdn.wqkv_z, batch_.mixed, batch_.qkv, count);
-  matmul(layer.gdn.beta_alpha, batch_.mixed, batch_.lo_inject, count);
+  matmul(layer.gdn.beta_alpha, batch_.mixed, batch_.lo_inject, count, lo_inject_stride());
 
   for (std::uint32_t t = 0; t < count; ++t) {
     const bool last = t + 1 == count;
@@ -1994,7 +2002,7 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
 
   // Shared expert: one dense slot for every token, so it runs as matmuls.
   matmul(layer.moe.gate_shared, batch_.mixed, batch_.shared_gate, count);
-  matmul(layer.moe.up_shared, batch_.mixed, batch_.shared_out, count);
+  matmul(layer.moe.up_shared, batch_.mixed, batch_.shared_out, count, hidden);
   silu_multiply_batch_kernel<<<dim3((plan_.shared_ff + kThreads - 1) / kThreads, count),
                                kThreads, 0, stream_>>>(
       batch_.shared_gate, batch_.shared_out, static_cast<int>(plan_.shared_ff));

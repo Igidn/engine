@@ -682,6 +682,11 @@ void launch_matvec(const TensorView& weights, const float* x, float* y,
 void launch_matmul(GgufType type, const std::uint8_t* weights, const float* x,
                    float* y, std::uint64_t rows, std::uint64_t cols,
                    std::uint64_t tokens, void* stream);
+// Same, with an explicit per-token stride of Y (elements between consecutive
+// token rows), for outputs carved out of a padded arena.
+void launch_matmul(GgufType type, const std::uint8_t* weights, const float* x,
+                   float* y, std::uint64_t rows, std::uint64_t cols,
+                   std::uint64_t tokens, std::uint64_t y_stride, void* stream);
 
 // Shared expert stack for the grouped MoE kernel. Every expert has the same
 // quant type and [expert_rows, expert_cols] shape, `expert_stride_bytes`
