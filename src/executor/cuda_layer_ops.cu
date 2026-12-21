@@ -189,13 +189,14 @@ __global__ void silu_scale_batch_kernel(float* out, const float* in, int in_stri
   out[static_cast<std::int64_t>(t) * n + i] = x / (1.0f + expf(-x));
 }
 
-__global__ void silu_multiply_batch_kernel(float* gate, const float* up, int n) {
+__global__ void silu_multiply_batch_kernel(float* gate, const float* up,
+                                           int up_stride, int n) {
   const int t = blockIdx.y;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const std::int64_t at = static_cast<std::int64_t>(t) * n + i;
   const float g = gate[at];
-  gate[at] = (g / (1.0f + expf(-g))) * up[at];
+  gate[at] = (g / (1.0f + expf(-g))) * up[static_cast<std::int64_t>(t) * up_stride + i];
 }
 
 __global__ void moe_reduce_batch_kernel(float* out, const float* down,
@@ -2023,7 +2024,8 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
   matmul(layer.moe.up_shared, batch_.mixed, batch_.shared_out, count, hidden);
   silu_multiply_batch_kernel<<<dim3((plan_.shared_ff + kThreads - 1) / kThreads, count),
                                kThreads, 0, stream_>>>(
-      batch_.shared_gate, batch_.shared_out, static_cast<int>(plan_.shared_ff));
+      batch_.shared_gate, batch_.shared_out, static_cast<int>(hidden),
+      static_cast<int>(plan_.shared_ff));
   matmul(layer.moe.down_shared, batch_.shared_gate, batch_.shared_out, count);
   matmul(layer.moe.router_shared, batch_.mixed, batch_.shared_scale, count);
 
