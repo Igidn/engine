@@ -318,7 +318,9 @@ Landed this round:
   tier: smoke and long-needle-8k output are byte-identical to the Round 12
   binary (8K: 48/48, KL 0.107925). API at 8K: decode p50 19.564 -> 23.252
   tok/s (+18.9%), TPOT 51 -> 43 ms; TTFT 128.4 -> 131.5 s (noise; no prefill
-  win claimed). At 2K: 26.138 -> 26.028 tok/s, TTFT 20.08 -> 19.73 s.
+  win claimed). At 2K: 26.138 -> 26.028 tok/s, TTFT 20.08 -> 19.73 s. Memory
+  cost: pooled keys are fp32, ~6 MiB per QSA layer at 32K (~25 MiB at 128K
+  with the 1.5x growth factor), against the 1.5 GiB GPU pool.
 - **#8 gate/up fusion** (`94acc65`, `4bf55c4`). Gate and up share a quant
   type in this model (both IQ2_XXS), so one block computes both row dots and
   writes `silu(gate) * up`; the expressions are unchanged, so the activation
