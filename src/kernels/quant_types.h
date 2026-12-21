@@ -692,6 +692,12 @@ void launch_matmul(GgufType type, const std::uint8_t* weights, const float* x,
                    float* y, std::uint64_t rows, std::uint64_t cols,
                    std::uint64_t tokens, std::uint64_t y_stride, void* stream);
 
+// The SIMT batched matmul alone (no tensor-core path): the kernel test A/Bs
+// the tensor-core result against it. Same contract as launch_matmul.
+void launch_matmul_simt(GgufType type, const std::uint8_t* weights, const float* x,
+                        float* y, std::uint64_t rows, std::uint64_t cols,
+                        std::uint64_t tokens, std::uint64_t y_stride, void* stream);
+
 // Shared expert stack for the grouped MoE kernel. Every expert has the same
 // quant type and [expert_rows, expert_cols] shape, `expert_stride_bytes`
 // apart in `data`.
