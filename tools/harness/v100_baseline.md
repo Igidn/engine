@@ -191,3 +191,37 @@ reserve 2,821 MiB, and the 20 GiB host pool holds 1,677,721 tokens.
   block header/table work: IQ4_XS recomputes its sub-block scale and the fp16
   header conversion for every element), attention re-reads KV per query head
   (8x redundant per KV head), attention softmax.
+
+## Round 11: KV decode sharing, llama.cpp survey
+
+The paged attention kernel decoded the same KV rows once per query head: 16
+query heads over 2 KV heads meant every K and V element was codec-read and
+header-worked eight times. `gather_selected_kv_kernel` now decodes each
+attended token's K and V slices once per KV head into a dense scratch buffer
+(`attn_scratch_`, `2 * kv_heads * 2,052 * head_dim` floats), and the attention
+kernel reads plain floats. The gather is tiled eight tokens per block (one
+block per token was thousands of tiny launches per layer). The per-head
+serial dot and the per-dim value accumulation keep their original order, so
+the smoke output is byte-identical to Round 10; the 8K prefill A/B below is
+back-to-back on the same prompt and flags (old `c466848` vs new `ac0353c`
+binaries, `--host-pool-bytes 2GiB`, wall including the model load; the 2K pair
+comes from separate runs and is noisier):
+
+| workload | before | after | speedup |
+|---|---:|---:|---:|
+| 2K prefill + 1 token | 58.9 s | 35.1 s | 1.68x |
+| 8K prefill + 1 token | 250.6 s | 122.6 s | 2.04x |
+| smoke suite (12 entries, 1,005 tokens) | 1:40.1 | 1:16.2 | 1.31x |
+| API 2K TTFT / decode | 37.7 s / 14.5 tok/s | 23.7 s / 18.9 tok/s | 1.59x / 1.30x |
+
+The smoke gate is unchanged: 56.52% top-1, KL 10.29 (median 0.0143) - the
+output JSONL is identical entry by entry. Long-context gate on the same
+build (`--host-pool-bytes 2GiB`, q8_0 KV): 76/76 top-1 over the three
+entries (long-needle-8k 48/48 in 119 s, long-chat-recall 20/20 in 170 s,
+long-needle-32k 8/8 in 537 s through the mapped host tier), KL mean 0.108,
+median 0.00027.
+
+`tools/harness/llamacpp_copy_list.md` surveys llama.cpp (a902b6a) for
+sm70-applicable techniques and maps each to its engine target;
+`tools/harness/fork_vs_copy.md` turns the numbers into a fork-or-copy
+recommendation.
