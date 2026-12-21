@@ -34,16 +34,44 @@ unchanged at 45.87%.
 | pp2048 tok/s | 1824 ± 24 |
 | tg128 tok/s | 78.6 ± 0.4 |
 
-## Long-context correctness gap
+## Long-context correctness (Round 8)
 
-The QSA indexer selection is not wired into the attention path yet:
-`dense_selection` attends only the most recent 512 indexer blocks (2048
-tokens) once the context exceeds them. Replaying the `long_context` golden
-suite: `long-needle-8k` (7.5K-token prompt) matched 1/48 tokens (top-1 0.021,
-mean KL 24.7) - the needle lies outside the attended window. The
-`long-needle-32k` and `long-chat-recall` replays were cut for budget (~30 min
-run at ~8 tok/s prefill on 16K+ prompts). Closing this needs the indexer
-scoring wired into `qsa_layer` plus indexer-K storage in the KV blocks.
+The QSA indexer is now wired into the attention path. Every KV token row
+carries the layer's raw indexer key after k/v, and the paged kernels take the
+row stride. `qsa_layer` projects the indexer query and key from the layer
+input, RMS-norms and rotates the query, caches the raw key, and for every
+completed 4-token block pools its members' raw keys (mean), RMS-norms the pool
+with the indexer k weight, rotates it at the block's first position, and
+scores it as `sum_h relu(q_h . pooled) / sqrt(128)`. The top-512 blocks drive
+both the attention and the prefetcher hook; the in-progress block is attended
+only when the sequence does not end on a block boundary, matching the
+reference tail.
+
+Validated against llama.cpp (b13525, f32 KV) at 7,538 tokens: the top-512
+block sets overlap 511/512, the needle block ranks 15 in both, and the final
+prefill logits give `KL(ref||engine) = 0.0099` with the same top-1 and top-10
+set.
+
+Golden `long_context` suite, one entry per process:
+
+| entry | compared tokens | before | after |
+|---|---:|---|---|
+| long-needle-8k | 48 | 1/48 top-1, KL 24.7 | 1/48, KL 24.1 |
+| long-needle-32k | 8 | not run | 8/8, KL 0.30 |
+| long-chat-recall | 20 | not run | 20/20, KL 0.003 |
+
+`long-needle-32k` needs 4,690 KV blocks against the 2,048-block GPU pool, so it
+runs through the mapped host tier: the tiered KV read path is exercised too.
+
+`long-needle-8k` stays at the smoke suite's worst-case tolerance (per-entry
+smoke KL spans 0.002..25.2): at 7.5K tokens the next-token distribution is a
+near tie, and the golden was captured with a q8_0 KV cache while the engine
+replays fp32. With f32 KV, llama.cpp itself does not reproduce the golden
+continuation (it repeats the prompt) even though its prefill logits agree with
+the engine's. Remaining gap: KV dtype parity with the capture, and the general
+per-token numeric gap that also shows in the smoke suite.
+
+Smoke gate unchanged: 12/15 entries, 45.87% top-1, KL 13.02 (median 11.84).
 
 ## Notes
 
