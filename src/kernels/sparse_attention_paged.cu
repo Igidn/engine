@@ -109,16 +109,20 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
   const int lane_in_token = lane % kLanesPerToken;
   const int token_in_warp = lane / kLanesPerToken;
   const float scale = rsqrtf(static_cast<float>(head_dim));
-  for (int i = warp * kTokensPerWarp + token_in_warp; i < count; i += kTokensInFlight) {
-    const std::uint8_t* row = row_ptrs[i];
+  for (int base = 0; base < count; base += kTokensInFlight) {
+    const int i = base + warp * kTokensPerWarp + token_in_warp;
     float dot = 0.0f;
-    for (int d = lane_in_token; d < head_dim; d += kLanesPerToken)
-      dot += q[head * head_dim + d] *
-             Codec::element(row, static_cast<std::uint32_t>(kv_head * head_dim + d));
+    if (i < count) {
+      const std::uint8_t* row = row_ptrs[i];
+      for (int d = lane_in_token; d < head_dim; d += kLanesPerToken)
+        dot += q[head * head_dim + d] *
+               Codec::element(row, static_cast<std::uint32_t>(kv_head * head_dim + d));
+    }
+    // Every lane group of the warp must reach the shuffles together.
 #pragma unroll
     for (int offset = kLanesPerToken / 2; offset > 0; offset /= 2)
       dot += __shfl_down_sync(0xffffffffu, dot, offset, kLanesPerToken);
-    if (lane_in_token == 0) scores[i] = dot * scale;
+    if (i < count && lane_in_token == 0) scores[i] = dot * scale;
   }
   __syncthreads();
 
