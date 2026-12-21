@@ -366,3 +366,60 @@ Still open, with the reason each is blocked:
 - **#11 device-side indexer top-k**: the host sync is consumed by the
   prefetcher's working-set pin, which takes block ids on the host, so a device
   top-k alone would only remove the host sort.
+
+## Round 14: fp16 tensor-core prefill matmul (gate-failed), multi-row MoE rows
+
+**fp16 wmma tensor-core matmul** (`ee5ed12`, reverted in `de1aaec`). The
+batched prefill matmul's SIMT inner loop is shared-load bound at one FFMA per
+0.5 shared floats. Volta has fp16 `mma` (m16n16k16), so the weight and
+activation tiles were dequantized into fp16 shared memory and multiplied with
+`nvcuda::wmma` fragments, fp32 accumulate, 64 rows x 128 tokens per block:
+weight dequantization is amortized over 128 tokens instead of 64 and the FMA
+work drops to tensor-core instructions. The SIMT kernel stays for chunks under
+128 tokens and as the test's reference.
+
+- Isolated kernel A/B (1024-token chunk, same buffers, `wmma_bench` on the
+  V100): IQ2_XXS 1024x4096 2.21 -> 0.94 ms (2.36x), IQ2_XS 4096x1024 1.91 ->
+  0.94 (2.02x), IQ4_XS 12288x4096 16.4 -> 7.42 (2.21x), Q4_K 4096x4096 6.08 ->
+  2.91 (2.09x), Q8_0 1024x4096 1.79 -> 0.78 (2.29x). Below 128 tokens the
+  half-empty token tile loses to SIMT, hence the threshold.
+- Device test (`tests/kernels/test_quant_matmul.cu`, rewritten to compare both
+  kernels with a float64 host dot, both the plain and a padded output stride):
+  relative Frobenius error 2.6e-4 for the tensor-core path against 8e-7 for
+  SIMT - the fp16 operand rounding, inside the Tier S 1e-2 budget.
+- Real-tensor check against SIMT on the actual GGUF weights (one tensor per
+  type): relative 2.0-3.0e-4 for F32, Q8_0, Q4_K, Q5_K, Q6_K, IQ3_S, IQ4_XS and
+  BF16 - uniform rounding, no outliers, so the kernel has no data-dependent
+  defect.
+- Smoke: top-1 0.565174, KL 10.2918 - every entry identical to the previous
+  build.
+- **long-needle-8k: 1/48, KL mean 25.15 (was 48/48, KL 0.108) - Tier S FAIL.**
+  The first generated token matches, the second flips (its logprob moved by
+  1.2 nats). The entry is the known knife-edge one (Round 8/13: a 1e-8-exact
+  split attention and a KV dtype mismatch flipped it the same way), so the
+  failure is chaotic amplification of a 2.6e-4 perturbation, not a kernel bug.
+  Per the gate policy the change was reverted rather than retried with a
+  different tile. long-chat-recall passed (20/20) before the 8K failure ended
+  the candidate; long-needle-32k was not run.
+
+The smoke floor in `gate.py` was also a rounded-up copy of the baseline
+(0.5652 vs 568/1005 = 0.565174), so the baseline build itself failed the gate
+by 3e-5; it now uses the exact ratio (`a4bcfd2`).
+
+**Multi-row MoE expert rows** (exact). Each block of the gate/up, fused
+gate/up and down expert kernels served one output row and re-read the
+activation for it; a block now serves four rows, loading each activation
+value once and multiplying it into four accumulators, with the tile loops
+unrolled at a constant bound so the per-token index arrays stay in registers.
+Every row keeps its own element order and reduction tree, so the output is
+bit-identical.
+
+| workload | before | after |
+|---|---:|---:|
+| 2K prefill + 1 token, wall (s), same-session A/B pairs | 106.20 / 106.64 | 103.99 / 103.86 |
+| 2K prefill + 1 token, wall (s), final build | 105.98 | 103.75 |
+| smoke suite | byte-identical | byte-identical |
+
+A first attempt that hoisted the assignment->token division into a dynamically
+indexed array regressed to 112.1 s (the array spilled to local memory); the
+constant-bound unroll is what keeps it in registers.

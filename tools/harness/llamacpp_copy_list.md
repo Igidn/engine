@@ -37,7 +37,9 @@ the compiled arch allows them, so its sm70 build is the relevant reference.
 | 11 | Device-side top-k for the indexer so selection never round-trips to the host | `CudaLayerOps::select_blocks` (`cuda_layer_ops.cu:1539`) | removes one `cudaStreamSynchronize` per QSA layer per token | open: the sync is consumed by the prefetcher's working-set pin, which takes block ids on the host, so a device top-k alone would only remove the host sort |
 | 12 | Indexer pooling with hoisted row headers and vector loads (`lightning-indexer.cu` does tile-wise MMA scoring) | `indexer.cu` `indexer_pool_kernel` | pool work is O(n_blocks) per token per layer; 2-4x on that kernel | **done** (`88a1c42` + `55197d4`): member rows resolved once per block, and pooled keys cached per layer/sequence (invalidated on pool growth) so each block is pooled once instead of once per token. 8K API decode 19.6→23.3 tok/s (+19%), TPOT 51→43 ms; smoke and long-needle-8k output byte-identical |
 | 13 | Mapped-host KV: batch the fetch and use vector copies (`staged_fetch.cu` already does uint4) | `staged_fetch.cu`, prefetcher | 32K host-tier latency | partly done |
+| 14 | fp16 `wmma` m16n16k16 tensor-core matmul over a dequantized fp16 shared tile (`mma.cuh`, `mma-tensor.cuh`) | `src/kernels/quant_matmul.cu` | FMA work → tensor cores; weight dequant amortized over 128 tokens | **gate-failed** (`ee5ed12`, reverted `de1aaec`): isolated matmul 2.0-2.4x, smoke unchanged, but long-needle-8k dropped to 1/48 (KL 25.1) → Tier S fail. The fp16 operand error (2.6e-4 relative, uniform across real tensors) is enough to flip that knife-edge entry |
 
 Not applicable on Volta: `cp.async` pipelines, TMA/mbarrier staging, int8
-tensor-core MMQ, bf16/fp8 MMA, `__grid_constant__` clusters. fp16 `wmma`
-applies but the engine's numerics are fp32 throughout.
+tensor-core MMQ, bf16/fp8 MMA, `__grid_constant__` clusters. fp16 `wmma` is
+supported and was tried (#14): it is fast but its fp16 operand rounding fails
+the long-context gate.

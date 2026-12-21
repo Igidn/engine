@@ -263,71 +263,98 @@ __device__ void moe_reduce_tile(float* accumulators, float* shared,
 // One (expert, row) of a gate or up stack over the expert's assignment bucket.
 // The weight row is dequantized once per tile of eight tokens; with
 // multiply_silu the previous kernel's gate value is gated and overwritten.
-template <typename Block>
+//
+// Each block now serves a tile of kMoeRowTile output rows: the activation
+// value is loaded once and multiplied into every row's accumulator, so the
+// activation reads per weight element drop by the tile size. Each row still
+// accumulates over exactly the same elements in the same order and reduces
+// through the same tree, so the output is bit-identical.
+constexpr int kMoeRowTile = 4;
+
+template <typename Block, int kRows>
 __global__ void moe_expert_rows_kernel(const Block* weights, const float* x,
                                        const int* counts, const int* offsets,
                                        const int* assignments, float* out,
                                        int rows, int cols, int top_k,
                                        bool multiply_silu) {
   constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
-  const int expert = blockIdx.x / rows;
-  const int row = blockIdx.x % rows;
+  const int row_groups = (rows + kRows - 1) / kRows;
+  const int expert = blockIdx.x / row_groups;
+  const int row0 = (blockIdx.x % row_groups) * kRows;
   const int assigned = counts[expert];
   if (assigned == 0) return;
   const int blocks_per_row = cols / kElements;
-  const Block* weight_row =
-      weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
+  const Block* weight_rows = weights +
+                             (static_cast<std::int64_t>(expert) * rows + row0) *
+                                 blocks_per_row;
   const int per_thread = cols / blockDim.x;
   __shared__ float shared[kMoeTokenTile * (kThreads / 32)];
   __shared__ float sums[kMoeTokenTile];
 
   for (int tile_start = 0; tile_start < assigned; tile_start += kMoeTokenTile) {
     const int tile = min(kMoeTokenTile, assigned - tile_start);
-    float accumulators[kMoeTokenTile] = {};
+    // Constant-bound unrolled loops: the tile index has to stay a compile-time
+    // constant or the arrays below spill to local memory.
+    int tokens[kMoeTokenTile];
+#pragma unroll
+    for (int t = 0; t < kMoeTokenTile; ++t)
+      tokens[t] = t < tile ? assignments[offsets[expert] + tile_start + t] / top_k : 0;
+    float accumulators[kRows][kMoeTokenTile] = {};
     for (int j = 0; j < per_thread; ++j) {
       const int element = threadIdx.x + j * blockDim.x;
-      const float weight = block_element(weight_row[element / kElements],
-                                         element % kElements);
-      for (int t = 0; t < tile; ++t) {
-        const int assignment = assignments[offsets[expert] + tile_start + t];
-        const int token = assignment / top_k;
-        accumulators[t] += weight * x[static_cast<std::int64_t>(token) * cols + element];
+      float values[kMoeTokenTile];
+#pragma unroll
+      for (int t = 0; t < kMoeTokenTile; ++t)
+        values[t] = t < tile ? x[static_cast<std::int64_t>(tokens[t]) * cols + element] : 0.0f;
+      for (int r = 0; r < kRows; ++r) {
+        if (row0 + r >= rows) continue;
+        const float weight = block_element(
+            weight_rows[static_cast<std::int64_t>(r) * blocks_per_row + element / kElements],
+            element % kElements);
+#pragma unroll
+        for (int t = 0; t < kMoeTokenTile; ++t) accumulators[r][t] += weight * values[t];
       }
     }
-    moe_reduce_tile(accumulators, shared, sums);
-    if (threadIdx.x < tile) {
-      const int position = offsets[expert] + tile_start + threadIdx.x;
-      float value = sums[threadIdx.x];
-      if (multiply_silu) {
-        const float gate = out[static_cast<std::int64_t>(position) * rows + row];
-        value = (gate / (1.0f + expf(-gate))) * value;
+    for (int r = 0; r < kRows; ++r) {
+      moe_reduce_tile(accumulators[r], shared, sums);
+      if (threadIdx.x < tile && row0 + r < rows) {
+        const int position = offsets[expert] + tile_start + threadIdx.x;
+        float value = sums[threadIdx.x];
+        if (multiply_silu) {
+          const float gate = out[static_cast<std::int64_t>(position) * rows + row0 + r];
+          value = (gate / (1.0f + expf(-gate))) * value;
+        }
+        out[static_cast<std::int64_t>(position) * rows + row0 + r] = value;
       }
-      out[static_cast<std::int64_t>(position) * rows + row] = value;
+      __syncthreads();
     }
-    __syncthreads();
   }
 }
 
 // Fused gate+up over an expert's assignment bucket: the same tiling as the
 // single-stack kernel, but one block computes both dots per element and writes
 // silu(gate) * up. Per-dot accumulation order is unchanged, so the activation
-// is bit-identical to the two-launch path.
-template <typename Block>
+// is bit-identical to the two-launch path. Two row tiles share each activation
+// load, and the gate/up row pair shares the element walk.
+template <typename Block, int kRows>
 __global__ void moe_expert_rows_pair_kernel(const Block* gate_weights,
                                             const Block* up_weights, const float* x,
                                             const int* counts, const int* offsets,
                                             const int* assignments, float* out,
                                             int rows, int cols, int top_k) {
   constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
-  const int expert = blockIdx.x / rows;
-  const int row = blockIdx.x % rows;
+  const int row_groups = (rows + kRows - 1) / kRows;
+  const int expert = blockIdx.x / row_groups;
+  const int row0 = (blockIdx.x % row_groups) * kRows;
   const int assigned = counts[expert];
   if (assigned == 0) return;
   const int blocks_per_row = cols / kElements;
-  const Block* gate_row =
-      gate_weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
-  const Block* up_row =
-      up_weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
+  const std::int64_t expert_base =
+      static_cast<std::int64_t>(expert) * rows * blocks_per_row;
+  const Block* gate_rows = gate_weights + expert_base +
+                           static_cast<std::int64_t>(row0) * blocks_per_row;
+  const Block* up_rows = up_weights + expert_base +
+                         static_cast<std::int64_t>(row0) * blocks_per_row;
   const int per_thread = cols / blockDim.x;
   __shared__ float shared[kMoeTokenTile * (kThreads / 32)];
   __shared__ float sums[kMoeTokenTile];
@@ -335,73 +362,102 @@ __global__ void moe_expert_rows_pair_kernel(const Block* gate_weights,
 
   for (int tile_start = 0; tile_start < assigned; tile_start += kMoeTokenTile) {
     const int tile = min(kMoeTokenTile, assigned - tile_start);
-    float gate_acc[kMoeTokenTile] = {};
-    float up_acc[kMoeTokenTile] = {};
+    int tokens[kMoeTokenTile];
+#pragma unroll
+    for (int t = 0; t < kMoeTokenTile; ++t)
+      tokens[t] = t < tile ? assignments[offsets[expert] + tile_start + t] / top_k : 0;
+    float gate_acc[kRows][kMoeTokenTile] = {};
+    float up_acc[kRows][kMoeTokenTile] = {};
     for (int j = 0; j < per_thread; ++j) {
       const int element = threadIdx.x + j * blockDim.x;
-      const float gate_weight =
-          block_element(gate_row[element / kElements], element % kElements);
-      const float up_weight =
-          block_element(up_row[element / kElements], element % kElements);
-      for (int t = 0; t < tile; ++t) {
-        const int assignment = assignments[offsets[expert] + tile_start + t];
-        const int token = assignment / top_k;
-        const float value = x[static_cast<std::int64_t>(token) * cols + element];
-        gate_acc[t] += gate_weight * value;
-        up_acc[t] += up_weight * value;
+      float values[kMoeTokenTile];
+#pragma unroll
+      for (int t = 0; t < kMoeTokenTile; ++t)
+        values[t] = t < tile ? x[static_cast<std::int64_t>(tokens[t]) * cols + element] : 0.0f;
+      for (int r = 0; r < kRows; ++r) {
+        if (row0 + r >= rows) continue;
+        const std::int64_t offset =
+            static_cast<std::int64_t>(r) * blocks_per_row + element / kElements;
+        const float gate_weight = block_element(gate_rows[offset], element % kElements);
+        const float up_weight = block_element(up_rows[offset], element % kElements);
+#pragma unroll
+        for (int t = 0; t < kMoeTokenTile; ++t) {
+          gate_acc[r][t] += gate_weight * values[t];
+          up_acc[r][t] += up_weight * values[t];
+        }
       }
     }
-    moe_reduce_tile(gate_acc, shared, sums);
-    if (threadIdx.x < kMoeTokenTile) gate_sums[threadIdx.x] = sums[threadIdx.x];
-    __syncthreads();
-    moe_reduce_tile(up_acc, shared, sums);
-    if (threadIdx.x < tile) {
-      const int position = offsets[expert] + tile_start + threadIdx.x;
-      const float gate = gate_sums[threadIdx.x];
-      out[static_cast<std::int64_t>(position) * rows + row] =
-          (gate / (1.0f + expf(-gate))) * sums[threadIdx.x];
+    for (int r = 0; r < kRows; ++r) {
+      moe_reduce_tile(gate_acc[r], shared, gate_sums);
+      if (threadIdx.x < kMoeTokenTile)
+        sums[threadIdx.x] = gate_sums[threadIdx.x];
+      __syncthreads();
+      moe_reduce_tile(up_acc[r], shared, sums);
+      if (threadIdx.x < tile && row0 + r < rows) {
+        const int position = offsets[expert] + tile_start + threadIdx.x;
+        const float gate = gate_sums[threadIdx.x];
+        out[static_cast<std::int64_t>(position) * rows + row0 + r] =
+            (gate / (1.0f + expf(-gate))) * sums[threadIdx.x];
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 }
 
 // One (expert, row) of the down stack: the activation rows are stored in
-// sorted-expert order, the result goes back to the assignment's own row.
-template <typename Block>
+// sorted-expert order, the result goes back to the assignment's own row. As in
+// the gate/up kernel, a block serves kRows output rows and shares each
+// activation load across them, with each row's accumulation and reduction
+// order unchanged.
+template <typename Block, int kRows>
 __global__ void moe_expert_down_kernel(const Block* weights, const float* act,
                                        const int* counts, const int* offsets,
                                        const int* assignments, float* out,
                                        int rows, int cols) {
   constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
-  const int expert = blockIdx.x / rows;
-  const int row = blockIdx.x % rows;
+  const int row_groups = (rows + kRows - 1) / kRows;
+  const int expert = blockIdx.x / row_groups;
+  const int row0 = (blockIdx.x % row_groups) * kRows;
   const int assigned = counts[expert];
   if (assigned == 0) return;
   const int blocks_per_row = cols / kElements;
-  const Block* weight_row =
-      weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
+  const Block* weight_rows = weights +
+                             (static_cast<std::int64_t>(expert) * rows + row0) *
+                                 blocks_per_row;
   const int per_thread = cols / blockDim.x;
   __shared__ float shared[kMoeTokenTile * (kThreads / 32)];
   __shared__ float sums[kMoeTokenTile];
 
   for (int tile_start = 0; tile_start < assigned; tile_start += kMoeTokenTile) {
     const int tile = min(kMoeTokenTile, assigned - tile_start);
-    float accumulators[kMoeTokenTile] = {};
+    int positions[kMoeTokenTile];
+#pragma unroll
+    for (int t = 0; t < kMoeTokenTile; ++t)
+      positions[t] = t < tile ? offsets[expert] + tile_start + t : 0;
+    float accumulators[kRows][kMoeTokenTile] = {};
     for (int j = 0; j < per_thread; ++j) {
       const int element = threadIdx.x + j * blockDim.x;
-      const float weight = block_element(weight_row[element / kElements],
-                                         element % kElements);
-      for (int t = 0; t < tile; ++t)
-        accumulators[t] +=
-            weight * act[static_cast<std::int64_t>(offsets[expert] + tile_start + t) * cols +
-                         element];
+      float values[kMoeTokenTile];
+#pragma unroll
+      for (int t = 0; t < kMoeTokenTile; ++t)
+        values[t] = t < tile ? act[static_cast<std::int64_t>(positions[t]) * cols + element] : 0.0f;
+      for (int r = 0; r < kRows; ++r) {
+        if (row0 + r >= rows) continue;
+        const float weight = block_element(
+            weight_rows[static_cast<std::int64_t>(r) * blocks_per_row + element / kElements],
+            element % kElements);
+#pragma unroll
+        for (int t = 0; t < kMoeTokenTile; ++t) accumulators[r][t] += weight * values[t];
+      }
     }
-    moe_reduce_tile(accumulators, shared, sums);
-    if (threadIdx.x < tile) {
-      const int position = offsets[expert] + tile_start + threadIdx.x;
-      out[static_cast<std::int64_t>(assignments[position]) * rows + row] = sums[threadIdx.x];
+    for (int r = 0; r < kRows; ++r) {
+      moe_reduce_tile(accumulators[r], shared, sums);
+      if (threadIdx.x < tile && row0 + r < rows) {
+        out[static_cast<std::int64_t>(assignments[positions[threadIdx.x]]) * rows + row0 + r] =
+            sums[threadIdx.x];
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 }
 
@@ -885,7 +941,8 @@ void launch_expert_rows_typed(const std::uint8_t* weights, const float* x,
                               const int* assignments, float* out, int experts,
                               int rows, int cols, int top_k, bool multiply_silu,
                               cudaStream_t stream) {
-  moe_expert_rows_kernel<Block><<<experts * rows, kThreads, 0, stream>>>(
+  moe_expert_rows_kernel<Block, kMoeRowTile>
+      <<<experts * ((rows + kMoeRowTile - 1) / kMoeRowTile), kThreads, 0, stream>>>(
       reinterpret_cast<const Block*>(weights), x, counts, offsets, assignments, out,
       rows, cols, top_k, multiply_silu);
 }
@@ -923,7 +980,8 @@ void launch_expert_rows_pair_typed(const std::uint8_t* gate, const std::uint8_t*
                                    const int* offsets, const int* assignments,
                                    float* out, int experts, int rows, int cols,
                                    int top_k, cudaStream_t stream) {
-  moe_expert_rows_pair_kernel<Block><<<experts * rows, kThreads, 0, stream>>>(
+  moe_expert_rows_pair_kernel<Block, kMoeRowTile>
+      <<<experts * ((rows + kMoeRowTile - 1) / kMoeRowTile), kThreads, 0, stream>>>(
       reinterpret_cast<const Block*>(gate), reinterpret_cast<const Block*>(up), x,
       counts, offsets, assignments, out, rows, cols, top_k);
 }
@@ -961,7 +1019,8 @@ void launch_expert_down_typed(const std::uint8_t* weights, const float* act,
                               const int* counts, const int* offsets,
                               const int* assignments, float* out, int experts,
                               int rows, int cols, cudaStream_t stream) {
-  moe_expert_down_kernel<Block><<<experts * rows, kThreads, 0, stream>>>(
+  moe_expert_down_kernel<Block, kMoeRowTile>
+      <<<experts * ((rows + kMoeRowTile - 1) / kMoeRowTile), kThreads, 0, stream>>>(
       reinterpret_cast<const Block*>(weights), act, counts, offsets, assignments, out,
       rows, cols);
 }
