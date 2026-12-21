@@ -85,6 +85,7 @@ if(CUDAToolkit_FOUND)
 
     add_library(engine_kernels STATIC
         src/kernels/quant_gemv.cu
+        src/kernels/quant_matmul.cu
         src/kernels/quant_gemm_moe.cu
         src/kernels/gdn_prefill.cu
         src/kernels/gdn_decode.cu
@@ -286,6 +287,11 @@ if(BUILD_TESTING)
         target_link_libraries(kv_quant_test PRIVATE engine_kv engine_gguf CUDA::cudart)
         add_test(NAME kv_quant_test COMMAND kv_quant_test)
         set_tests_properties(kv_quant_test PROPERTIES LABELS gpu)
+
+        add_executable(quant_matmul_test tests/kernels/test_quant_matmul.cu)
+        target_link_libraries(quant_matmul_test PRIVATE engine_kernels CUDA::cudart)
+        add_test(NAME quant_matmul_test COMMAND quant_matmul_test)
+        set_tests_properties(quant_matmul_test PROPERTIES LABELS gpu)
     endif()
 
     add_executable(quant_types_test tests/kernels/test_quant_types.cpp)

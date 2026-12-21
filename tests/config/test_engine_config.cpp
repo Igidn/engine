@@ -56,20 +56,21 @@ void test_defaults_match_memory_budget() {
     CHECK(engine::validate_config(cfg).empty());
 
     const engine::MemoryBudget budget = engine::compute_budget(cfg);
-    // 131,072 tokens * 10,880 B/token (q8_0, 10 QSA layers).
-    CHECK(budget.bytes_per_token == 10880);
-    CHECK(budget.gpu_kv_bytes == 10880ULL * 131072ULL);
-    CHECK(budget.gpu_kv_bytes == 1426063360ULL);
-    // V100 profile: ~11.9 GiB weights+runtime and a 1.36 GiB GPU pool leave
+    // 131,072 tokens * 12,800 B/token (q8_0 packed rows plus block padding,
+    // 10 QSA layers).
+    CHECK(budget.bytes_per_token == 12800);
+    CHECK(budget.gpu_kv_bytes == 12800ULL * 131072ULL);
+    CHECK(budget.gpu_kv_bytes == 1677721600ULL);
+    // V100 profile: ~11.9 GiB weights+runtime and a 1.56 GiB GPU pool leave
     // the rest of the 16,384 MiB as compute-buffer headroom.
     CHECK(engine::kVramTotalBytes == engine::mib(16384));
     CHECK(engine::kWeightsRuntimeBytes == engine::mib(11963));
     CHECK(engine::kWeightsRuntimeBytes + budget.gpu_kv_bytes < engine::kVramTotalBytes);
-    CHECK(budget.reserve == engine::mib(3061));
+    CHECK(budget.reserve == engine::mib(2821));
     CHECK(engine::kWeightsRuntimeBytes + budget.gpu_kv_bytes + budget.reserve ==
           engine::kVramTotalBytes);
     CHECK(budget.gdn_state_bytes == 0);
-    CHECK(budget.host_kv_tokens == engine::gib(20) / 10880);
+    CHECK(budget.host_kv_tokens == engine::gib(20) / 12800);
     CHECK(budget.total_logical_tokens == 131072 + budget.host_kv_tokens);
     CHECK(cfg.max_logical_ctx <= budget.total_logical_tokens);
 }
@@ -79,23 +80,23 @@ void test_pools_and_dtypes() {
         const auto cfg = load({"--host-pool-bytes", "6GiB"});
         CHECK(cfg.host_pool_bytes == engine::gib(6));
         const auto budget = engine::compute_budget(cfg);
-        CHECK(budget.host_kv_tokens == engine::gib(6) / 10880);
+        CHECK(budget.host_kv_tokens == engine::gib(6) / 12800);
     }
     {  // A zero host pool is coherent as long as the logical target fits GPU.
         const auto cfg = load({"--host-pool-bytes", "0", "--max-logical-ctx", "131072"});
         CHECK(cfg.host_pool_bytes == 0);
     }
-    {  // q4_0 halves KV cost.
+    {  // q4_0 KV is 7,040 B/token (packed 6,480 plus block padding).
         const auto cfg = load({"--kv-dtype=q4_0"});
         const auto budget = engine::compute_budget(cfg);
-        CHECK(budget.bytes_per_token == 5440);
-        CHECK(budget.gpu_kv_bytes == 5440ULL * 131072ULL);
-        CHECK(budget.host_kv_tokens == engine::gib(20) / 5440);
+        CHECK(budget.bytes_per_token == 7040);
+        CHECK(budget.gpu_kv_bytes == 7040ULL * 131072ULL);
+        CHECK(budget.host_kv_tokens == engine::gib(20) / 7040);
     }
     {  // GDN state is charged against VRAM reserve.
         const auto budget = engine::compute_budget(engine::EngineConfig{}, 1000, 4);
         CHECK(budget.gdn_state_bytes == 4000);
-        CHECK(budget.reserve == engine::mib(3061) - 4000);
+        CHECK(budget.reserve == engine::mib(2821) - 4000);
     }
 }
 

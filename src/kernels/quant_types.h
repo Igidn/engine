@@ -676,6 +676,13 @@ void launch_matvec(GgufType type, const std::uint8_t* weights, const float* x,
 void launch_matvec(const TensorView& weights, const float* x, float* y,
                    void* stream);
 
+// Y[t][r] = sum_c X[t][c] * W[r][c] for `tokens` input rows (X is
+// [tokens][cols], Y is [tokens][rows]): the batched form of launch_matvec.
+// Implemented in src/kernels/quant_matmul.cu.
+void launch_matmul(GgufType type, const std::uint8_t* weights, const float* x,
+                   float* y, std::uint64_t rows, std::uint64_t cols,
+                   std::uint64_t tokens, void* stream);
+
 // Shared expert stack for the grouped MoE kernel. Every expert has the same
 // quant type and [expert_rows, expert_cols] shape, `expert_stride_bytes`
 // apart in `data`.

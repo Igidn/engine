@@ -12,10 +12,14 @@ namespace engine {
 enum class KvTier { Ram, Nvme, File };
 enum class KvDtype { Q8_0, Q4_0 };
 
-// KV cost per token across the 10 QSA layers, measured with q8_0 and halved
-// for q4_0.
-inline constexpr std::uint64_t kKvBytesPerTokenQ8_0 = 10880;
-inline constexpr std::uint64_t kKvBytesPerTokenQ4_0 = 5440;
+// KV cost per token across the 10 QSA layers of this engine's packed rows:
+// 36 whole 32-element blocks per row (k, v and the indexer key), 1,224 B for
+// q8_0 and 648 B for q4_0, plus the per-block tail padding to the 4 KiB
+// transport unit (64 rows per block: 56 B q8_0 / 56 B q4_0 per row). That is
+// 1,280 / 704 B per row, 12,800 / 7,040 B per token across the 10 layers.
+// (llama.cpp's K+V layout is 10,880 / 5,440 B and under-estimates capacity.)
+inline constexpr std::uint64_t kKvBytesPerTokenQ8_0 = 12800;
+inline constexpr std::uint64_t kKvBytesPerTokenQ4_0 = 7040;
 
 inline constexpr std::uint64_t kib(std::uint64_t n) { return n * 1024ULL; }
 inline constexpr std::uint64_t mib(std::uint64_t n) { return n * 1024ULL * 1024ULL; }
