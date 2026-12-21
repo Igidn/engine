@@ -2377,6 +2377,12 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
     dump("dbg_down-" + il, batch_.expert_down + last * top_k * hidden, top_k * hidden);
     dump("dbg_assignments-" + il, reinterpret_cast<const float*>(batch_.assignments),
          count * top_k);
+    dump("dbg_counts-" + il, reinterpret_cast<const float*>(batch_.expert_counts),
+         plan_.n_experts);
+    dump("dbg_offsets-" + il, reinterpret_cast<const float*>(batch_.expert_offsets),
+         plan_.n_experts);
+    dump("dbg_cursor-" + il, reinterpret_cast<const float*>(batch_.expert_cursor),
+         plan_.n_experts);
     dump("ffn_moe_plus_shexp-" + il, batch_.moe_out + last * hidden, hidden);
     dump("ffn_shexp-" + il, batch_.shared_out + last * hidden, hidden);
     dump("shared_expert_gate-" + il, batch_.shared_scale + last, 1);
