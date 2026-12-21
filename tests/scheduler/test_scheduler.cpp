@@ -208,6 +208,42 @@ void test_missing_output_and_argmax() {
     CHECK(engine::Scheduler::argmax(logits) == 1);  // ties go to the lowest index
 }
 
+void test_eos_stop() {
+    engine::Scheduler scheduler({.chunked_prefill_tokens = 8,
+                                 .max_running_seqs = 1,
+                                 .eos_token = 2});
+    const engine::SeqId id = scheduler.submit({{1, 3, 4}, 10});
+    scheduler.step();
+    scheduler.on_step_done(output_for(id, 5));
+    CHECK((scheduler.generated(id) == std::vector<engine::TokenId>{5}));
+    CHECK(!scheduler.finished(id));
+
+    scheduler.step();
+    scheduler.on_step_done(output_for(id, 2));  // EOS: finishes, not emitted
+    CHECK(scheduler.finished(id));
+    CHECK((scheduler.generated(id) == std::vector<engine::TokenId>{5}));
+    CHECK((scheduler.history(id) == std::vector<engine::TokenId>{1, 3, 4, 5}));
+    CHECK(scheduler.running_count() == 0);
+
+    // EOS as the very first sampled token ends with an empty stream.
+    engine::Scheduler immediate({.chunked_prefill_tokens = 8,
+                                 .max_running_seqs = 1,
+                                 .eos_token = 2});
+    const engine::SeqId first = immediate.submit({{7, 8}, 4});
+    immediate.step();
+    immediate.on_step_done(output_for(first, 2));
+    CHECK(immediate.finished(first));
+    CHECK(immediate.generated(first).empty());
+
+    // Without a configured EOS the same token is ordinary output.
+    engine::Scheduler plain({.chunked_prefill_tokens = 8, .max_running_seqs = 1});
+    const engine::SeqId other = plain.submit({{7, 8}, 4});
+    plain.step();
+    plain.on_step_done(output_for(other, 2));
+    CHECK(!plain.finished(other));
+    CHECK((plain.generated(other) == std::vector<engine::TokenId>{2}));
+}
+
 void test_release_tracking() {
     engine::Scheduler scheduler({.chunked_prefill_tokens = 8, .max_running_seqs = 2});
     const engine::SeqId id = scheduler.submit({{1, 2}, 1});
@@ -249,6 +285,7 @@ int main() {
     test_snapshot_preemption();
     test_cancel();
     test_missing_output_and_argmax();
+    test_eos_stop();
     test_release_tracking();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";

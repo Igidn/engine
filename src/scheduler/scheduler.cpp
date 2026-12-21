@@ -131,6 +131,10 @@ void Scheduler::on_step_done(const EngineStepOutput& output) {
 
     const TokenId next = argmax(result->next_token_logits);
     if (next == kInvalidTokenId) continue;
+    if (config_.eos_token != kInvalidTokenId && next == config_.eos_token) {
+      finish_request(state);
+      continue;
+    }
     state.history.push_back(next);
     state.generated.push_back(next);
     if (state.max_tokens != 0 && state.generated.size() >= state.max_tokens)
