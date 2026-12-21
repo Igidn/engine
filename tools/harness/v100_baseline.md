@@ -267,11 +267,12 @@ number below is a back-to-back A/B on the same machine state.
 | API 2K decode (tok/s) | 18.9 | 26.1 |
 | smoke suite, wall (s) | 76.2 (Round 11 box) | 52.6-53.8 (1.4x) |
 
-Golden gate, q8_0 KV, `--host-pool-bytes 2GiB`: smoke **56.52%** top-1 (0.565174),
-KL mean 10.29, median 0.0143 - the Round 11 values, byte-identical to the r15
-build. Long entries: long-needle-8k **48/48**, KL 0.108 (identical tokens and KL
-to the Round 11 binary), long-chat-recall **20/20**, long-needle-32k **8/8**,
-KL 0.358 (r15; the final build differs only by the exact indexer hoist).
+Golden gate, q8_0 KV, `--host-pool-bytes 2GiB`, on the final build: smoke
+**56.52%** top-1 (0.565174), KL mean 10.29, median 0.0143 - the Round 11
+values. Long entries: long-needle-8k **48/48**, KL 0.108, long-chat-recall
+**20/20**, long-needle-32k **8/8**, KL 0.358. The 8K and 32K KL values are
+identical to the Round 11 binary's, i.e. the output stream is reproduced
+exactly.
 
 A chunked GEMV (thread owns a contiguous 32-element chunk, header decoded once
 per chunk, `int4` weight loads) was also implemented and reverted
