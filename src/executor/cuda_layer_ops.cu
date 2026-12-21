@@ -996,6 +996,9 @@ class CudaLayerOps final : public LayerOps {
       throw std::runtime_error(
           "cuda backend: KV row layout does not match the model geometry");
     CUDA_CHECK(cudaStreamCreate(&stream_));
+    pooled_cache_.assign(plan_.layers.size(), nullptr);
+    pooled_cache_seq_.assign(plan_.layers.size(), kInvalidSeqId);
+    pooled_cached_blocks_.assign(plan_.layers.size(), 0);
     upload_weights(tensors);
     allocate_scratch();
   }
@@ -1004,7 +1007,8 @@ class CudaLayerOps final : public LayerOps {
     if (stream_ != nullptr) cudaStreamDestroy(stream_);
     if (scratch_ != nullptr) cudaFree(scratch_);
     if (residual_ != nullptr) cudaFree(residual_);
-    if (pooled_keys_ != nullptr) cudaFree(pooled_keys_);
+    for (float*& cache : pooled_cache_)
+      if (cache != nullptr) cudaFree(cache);
     if (indexer_scores_ != nullptr) cudaFree(indexer_scores_);
     if (attn_scratch_ != nullptr) cudaFree(attn_scratch_);
     if (block_table_device_ != nullptr) cudaFree(block_table_device_);
@@ -1040,7 +1044,7 @@ class CudaLayerOps final : public LayerOps {
   void seed_residual(std::span<const TokenId> tokens);
   void append_kv(LayerId layer, Sequence& seq, const float* k, const float* v,
                  const float* indexer_k, std::uint32_t position);
-  IndexerSelection select_blocks(LayerId layer, std::uint32_t seq_len,
+  IndexerSelection select_blocks(LayerId layer, SeqId seq, std::uint32_t seq_len,
                                  const BlockTableEntry* table_device,
                                  float* indexer_q);
   void ensure_indexer_capacity(std::uint32_t blocks);
@@ -1121,8 +1125,15 @@ class CudaLayerOps final : public LayerOps {
   std::map<SeqId, std::vector<TokenId>> ple_recent_;
   float* indexer_q_ = nullptr;     // indexer_heads * indexer_dim
   float* indexer_k_ = nullptr;     // indexer_dim, raw (not normed or rotated)
-  float* pooled_keys_ = nullptr;   // indexer_capacity_ * indexer_dim
+  float* pooled_keys_ = nullptr;   // points at the current layer's cache
   float* indexer_scores_ = nullptr;  // indexer_capacity_
+  // Per-layer cache of pooled indexer keys. A block's pooled key does not
+  // depend on the query token, so it is computed once and reused across the
+  // tokens of a prefill chunk and across decode steps; only appending a new
+  // block does work. Keyed by sequence: SeqIds are never reused.
+  std::vector<float*> pooled_cache_;
+  std::vector<SeqId> pooled_cache_seq_;
+  std::vector<std::uint32_t> pooled_cached_blocks_;
   // Decoded K/V of the attended tokens for paged attention: the query heads of
   // one KV head share the decode. 2 * kv_heads * kMaxAttended * head_dim.
   float* attn_scratch_ = nullptr;
@@ -1548,17 +1559,26 @@ void CudaLayerOps::append_kv(LayerId layer, Sequence& seq, const float* k,
 
 void CudaLayerOps::ensure_indexer_capacity(std::uint32_t blocks) {
   if (blocks <= indexer_capacity_) return;
-  if (pooled_keys_ != nullptr) cudaFree(pooled_keys_);
+  // Geometric growth: decode adds one block every four tokens, so growing
+  // exactly would reallocate (and drop the pooled cache) on almost every
+  // step. The cache is invalidated because its buffers are reallocated.
+  const std::uint32_t capacity =
+      std::max(blocks, indexer_capacity_ + indexer_capacity_ / 2 + 64);
   if (indexer_scores_ != nullptr) cudaFree(indexer_scores_);
-  indexer_capacity_ = blocks;
-  CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&pooled_keys_),
-                        static_cast<std::size_t>(blocks) * plan_.indexer_dim *
-                            sizeof(float)));
   CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&indexer_scores_),
-                        static_cast<std::size_t>(blocks) * sizeof(float)));
+                        static_cast<std::size_t>(capacity) * sizeof(float)));
+  for (float*& cache : pooled_cache_) {
+    if (cache != nullptr) cudaFree(cache);
+    cache = nullptr;
+  }
+  pooled_cache_seq_.assign(pooled_cache_seq_.size(), kInvalidSeqId);
+  pooled_cached_blocks_.assign(pooled_cached_blocks_.size(), 0);
+  pooled_keys_ = nullptr;
+  indexer_capacity_ = capacity;
 }
 
-IndexerSelection CudaLayerOps::select_blocks(LayerId layer, std::uint32_t seq_len,
+IndexerSelection CudaLayerOps::select_blocks(LayerId layer, SeqId seq,
+                                             std::uint32_t seq_len,
                                              const BlockTableEntry* table_device,
                                              float* indexer_q) {
   IndexerSelection selection;
@@ -1571,14 +1591,30 @@ IndexerSelection CudaLayerOps::select_blocks(LayerId layer, std::uint32_t seq_le
   if (n_blocks == 0) return selection;
   ensure_indexer_capacity(n_blocks);
 
-  indexer_pool_paged(
-      table_device, layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
-      layout_.rows, n_blocks,
-      reinterpret_cast<const float*>(
-          device_weight(plan_.layer(layer).attention.indexer_k_norm.tensor)),
-      plan_.indexer_dim, plan_.rope_dims, plan_.rope_theta, plan_.rms_epsilon,
-      pooled_keys_, stream_);
-  indexer_score_paged(indexer_q, pooled_keys_, n_blocks, plan_.indexer_heads,
+  const std::size_t layer_index = static_cast<std::size_t>(layer);
+  float*& pooled = pooled_cache_[layer_index];
+  if (pooled == nullptr) {
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&pooled),
+                          static_cast<std::size_t>(indexer_capacity_) *
+                              plan_.indexer_dim * sizeof(float)));
+  }
+  if (pooled_cache_seq_[layer_index] != seq ||
+      pooled_cached_blocks_[layer_index] > n_blocks)
+    pooled_cached_blocks_[layer_index] = 0;
+  pooled_cache_seq_[layer_index] = seq;
+  const std::uint32_t cached = pooled_cached_blocks_[layer_index];
+  if (n_blocks > cached) {
+    indexer_pool_paged(
+        table_device, layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
+        layout_.rows, n_blocks - cached,
+        reinterpret_cast<const float*>(
+            device_weight(plan_.layer(layer).attention.indexer_k_norm.tensor)),
+        plan_.indexer_dim, plan_.rope_dims, plan_.rope_theta, plan_.rms_epsilon,
+        cached, pooled, stream_);
+    pooled_cached_blocks_[layer_index] = n_blocks;
+  }
+  pooled_keys_ = pooled;  // debug dumps read the current layer's cache
+  indexer_score_paged(indexer_q, pooled, n_blocks, plan_.indexer_heads,
                       plan_.indexer_dim, indexer_scores_, stream_);
 
   std::vector<float> scores(n_blocks);
@@ -2081,7 +2117,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
                               table.size() * sizeof(BlockTableEntry),
                               cudaMemcpyHostToDevice, stream_));
     const IndexerSelection selection =
-        select_blocks(ctx.layer, seq_len, block_table_device_, indexer_q);
+        select_blocks(ctx.layer, ctx.seq.id, seq_len, block_table_device_, indexer_q);
     paged_sparse_attn(q, table.data(), block_table_device_, static_cast<std::uint32_t>(table.size()),
                       selection, layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
                       seq_len, plan_.q_heads, plan_.kv_heads, plan_.head_dim,
@@ -2211,7 +2247,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
                               table.size() * sizeof(BlockTableEntry),
                               cudaMemcpyHostToDevice, stream_));
     const IndexerSelection selection =
-        select_blocks(ctx.layer, seq_len, block_table_device_, indexer_q_);
+        select_blocks(ctx.layer, ctx.seq.id, seq_len, block_table_device_, indexer_q_);
     const std::uint32_t n_blocks = seq_len / kIndexerBlockTokens;
     if (t + 1 == ctx.tokens.size() && n_blocks > 0) {
       const std::string il = std::to_string(ctx.layer);

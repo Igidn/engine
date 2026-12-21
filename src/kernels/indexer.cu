@@ -42,8 +42,8 @@ __global__ void indexer_pool_kernel(
     const BlockTableEntry* table, const std::uint8_t* gpu_pool,
     const std::uint8_t* host_pool, std::uint64_t block_bytes, KvRowLayout rows,
     const float* k_norm, int dim, int rope_dims, float theta, float epsilon,
-    float* pooled) {
-  const int block = blockIdx.x;
+    int first_block, float* pooled) {
+  const int block = first_block + blockIdx.x;
   const int first = block * static_cast<int>(kIndexerBlockTokens);
   extern __shared__ float key[];
   __shared__ float reduction[kThreads];
@@ -117,7 +117,8 @@ void indexer_pool_paged(const BlockTableEntry* table, const std::uint8_t* gpu_po
                         const std::uint8_t* host_pool, std::uint64_t block_bytes,
                         const KvRowLayout& rows, std::uint32_t n_blocks,
                         const float* k_norm, std::uint32_t dim, std::uint32_t rope_dims,
-                        float theta, float epsilon, float* pooled, void* stream) {
+                        float theta, float epsilon, std::uint32_t first_block,
+                        float* pooled, void* stream) {
   if (n_blocks == 0) return;
   if (table == nullptr || gpu_pool == nullptr || k_norm == nullptr ||
       pooled == nullptr)
@@ -135,12 +136,14 @@ void indexer_pool_paged(const BlockTableEntry* table, const std::uint8_t* gpu_po
     indexer_pool_kernel<KvCodecQ8_0><<<n_blocks, kThreads, dim * sizeof(float),
                                        cuda_stream>>>(
         table, gpu_pool, host_pool, block_bytes, rows, k_norm,
-        static_cast<int>(dim), static_cast<int>(rope_dims), theta, epsilon, pooled);
+        static_cast<int>(dim), static_cast<int>(rope_dims), theta, epsilon,
+        static_cast<int>(first_block), pooled);
   } else {
     indexer_pool_kernel<KvCodecQ4_0><<<n_blocks, kThreads, dim * sizeof(float),
                                        cuda_stream>>>(
         table, gpu_pool, host_pool, block_bytes, rows, k_norm,
-        static_cast<int>(dim), static_cast<int>(rope_dims), theta, epsilon, pooled);
+        static_cast<int>(dim), static_cast<int>(rope_dims), theta, epsilon,
+        static_cast<int>(first_block), pooled);
   }
 }
 

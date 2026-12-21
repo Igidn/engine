@@ -218,7 +218,7 @@ void indexer_pool_paged(const BlockTableEntry* table, const std::uint8_t* gpu_po
                         const KvRowLayout& rows, std::uint32_t n_blocks,
                         const float* k_norm, std::uint32_t dim,
                         std::uint32_t rope_dims, float theta, float epsilon,
-                        float* pooled, void* stream);
+                        std::uint32_t first_block, float* pooled, void* stream);
 // Indexer scores [n_blocks] of one query token (already normed and rotated)
 // against pooled keys: sum over heads of the rectified dot product, scaled by
 // 1/sqrt(dim).
