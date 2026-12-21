@@ -174,9 +174,9 @@ __global__ void rope_partial_kernel(float* data, int heads, int head_dim,
   const float x1 = base[pair + pairs_per_head];
   base[pair] = x0 * cosine - x1 * sine;
   base[pair + pairs_per_head] = x0 * sine + x1 * cosine;
-  if (heads == 4 && position == 30 && threadIdx.x < 2)
-    printf("DBG rope idx%d: dim=%d head=%d pair=%d x0=%f x1=%f cos=%f sin=%f w0=%f w1=%f\n",
-           threadIdx.x, head_dim, head, pair, x0, x1, cosine, sine, base[pair],
+  if (threadIdx.x == 0)
+    printf("DBG rope: heads=%d pos=%d dim=%d head=%d pair=%d x0=%f x1=%f cos=%f sin=%f w0=%f w1=%f\n",
+           heads, position, head_dim, head, pair, x0, x1, cosine, sine, base[pair],
            base[pair + pairs_per_head]);
 }
 
