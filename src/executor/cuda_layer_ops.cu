@@ -2333,6 +2333,10 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
                                    stream_>>>(batch_.expert_ids, batch_.expert_offsets,
                                               batch_.expert_cursor, batch_.assignments,
                                               assignments);
+  dump("dbg_ids_all-" + std::to_string(ctx.layer),
+       reinterpret_cast<const float*>(batch_.expert_ids), count * top_k);
+  dump("dbg_assignments_early-" + std::to_string(ctx.layer),
+       reinterpret_cast<const float*>(batch_.assignments), count * top_k);
   launch_expert_rows(layer.moe.gate_exps.tensor->quant_type,
                      device_weight(layer.moe.gate_exps.tensor), batch_.mixed,
                      batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
