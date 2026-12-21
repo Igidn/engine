@@ -33,9 +33,28 @@ __global__ void matvec_kernel(const Block* weights, const float* x, float* y,
   const int blocks_per_row = cols / kElements;
   const Block* row_weights = weights + static_cast<std::size_t>(row) * blocks_per_row;
 
-  float sum = 0.0f;
-  for (int element = lane; element < cols; element += kThreadsPerRow)
-    sum += x[element] * block_element(row_weights[element / kElements], element % kElements);
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
+  float sum2 = 0.0f;
+  float sum3 = 0.0f;
+  int element = lane;
+  // Four independent accumulators: the dequant chain is long and the FMA
+  // dependency would otherwise serialize each thread's iterations.
+  for (; element + 3 * kThreadsPerRow < cols; element += 4 * kThreadsPerRow) {
+    sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
+    sum1 += x[element + kThreadsPerRow] *
+            block_element(row_weights[(element + kThreadsPerRow) / kElements],
+                          (element + kThreadsPerRow) % kElements);
+    sum2 += x[element + 2 * kThreadsPerRow] *
+            block_element(row_weights[(element + 2 * kThreadsPerRow) / kElements],
+                          (element + 2 * kThreadsPerRow) % kElements);
+    sum3 += x[element + 3 * kThreadsPerRow] *
+            block_element(row_weights[(element + 3 * kThreadsPerRow) / kElements],
+                          (element + 3 * kThreadsPerRow) % kElements);
+  }
+  for (; element < cols; element += kThreadsPerRow)
+    sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
+  float sum = (sum0 + sum1) + (sum2 + sum3);
 
   if constexpr (kThreadsPerRow <= 32) {
     for (int offset = kThreadsPerRow / 2; offset > 0; offset /= 2)
