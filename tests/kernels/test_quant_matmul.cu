@@ -28,9 +28,16 @@ namespace {
         }                                                                    \
     } while (0)
 
-constexpr std::uint64_t kRows = 67;   // not a multiple of the 64-row block tile
-constexpr std::uint64_t kCols = 256;
-constexpr std::uint64_t kTokens = 37;  // not a multiple of the 64-token tile
+struct Shape {
+    std::uint64_t rows;
+    std::uint64_t cols;
+    std::uint64_t tokens;
+};
+
+// Model-like shapes plus tails that are not multiples of the 64x64 tile.
+constexpr Shape kShapes[] = {
+    {67, 256, 37}, {260, 8192, 8}, {8192, 256, 8}, {12288, 2048, 16}, {512, 2048, 100},
+};
 
 std::vector<float> random_values(std::size_t count, std::mt19937& rng) {
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -96,7 +103,10 @@ void quantize_bf16(std::vector<std::uint8_t>& bytes, const std::vector<float>& v
         out[i] = static_cast<std::uint16_t>((bits[i] + 0x7fffu + ((bits[i] >> 16) & 1u)) >> 16);
 }
 
-int check_type(engine::GgufType type, std::mt19937& rng, const char* name) {
+int check_type(engine::GgufType type, std::mt19937& rng, const char* name, Shape shape) {
+    const std::uint64_t kRows = shape.rows;
+    const std::uint64_t kCols = shape.cols;
+    const std::uint64_t kTokens = shape.tokens;
     const std::uint64_t row_bytes = engine::quantized_row_bytes(type, kCols);
     std::vector<std::uint8_t> weights(static_cast<std::size_t>(row_bytes) * kRows);
     const std::vector<float> values = random_values(kRows * kCols, rng);
@@ -170,7 +180,10 @@ int check_type(engine::GgufType type, std::mt19937& rng, const char* name) {
             ++failures;
         }
     }
-    std::printf("%-5s max |matmul - matvec| = %.3e\n", name, worst);
+    std::printf("%-5s %5llu x %5llu x %4llu max |matmul - matvec| = %.3e\n", name,
+                static_cast<unsigned long long>(kRows),
+                static_cast<unsigned long long>(kCols),
+                static_cast<unsigned long long>(kTokens), worst);
     return failures;
 }
 
@@ -180,10 +193,12 @@ int main() {
     CUDA_CHECK(cudaSetDevice(0));
     std::mt19937 rng(1234);
     int failures = 0;
-    failures += check_type(engine::GgufType::Q8_0, rng, "q8_0");
-    failures += check_type(engine::GgufType::Q4_0, rng, "q4_0");
-    failures += check_type(engine::GgufType::BF16, rng, "bf16");
-    failures += check_type(engine::GgufType::F32, rng, "f32");
+    for (const Shape shape : kShapes) {
+        failures += check_type(engine::GgufType::Q8_0, rng, "q8_0", shape);
+        failures += check_type(engine::GgufType::Q4_0, rng, "q4_0", shape);
+        failures += check_type(engine::GgufType::BF16, rng, "bf16", shape);
+        failures += check_type(engine::GgufType::F32, rng, "f32", shape);
+    }
     if (failures != 0) {
         std::fprintf(stderr, "%d batched matmul element(s) failed\n", failures);
         return 1;
