@@ -742,7 +742,7 @@ class CudaLayerOps final : public LayerOps {
   std::vector<std::uint32_t> host_ids_;
   std::vector<float> host_scales_;
   std::vector<float> dump_host_;
-  bool debug_once_ = true;
+  bool debug_once_ = true;  // one dump set per prefill step, none for decode
   std::map<const TensorView*, std::uint8_t*> device_weights_;
   std::vector<std::uint8_t*> weight_allocations_;
 };
@@ -1130,7 +1130,10 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
 void CudaLayerOps::gdn_layer(LayerContext& ctx) {
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   tokens_in_step_ = static_cast<std::uint32_t>(ctx.tokens.size());
-  if (ctx.layer == 0) seed_residual(ctx.tokens);
+  if (ctx.layer == 0) {
+    debug_once_ = !ctx.decode;
+    seed_residual(ctx.tokens);
+  }
 
   GdnStateHandle handle = ctx.seq.gdn_handle;
   if (!handle.valid()) {
@@ -1232,7 +1235,10 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
 std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   tokens_in_step_ = static_cast<std::uint32_t>(ctx.tokens.size());
-  if (ctx.layer == 0) seed_residual(ctx.tokens);
+  if (ctx.layer == 0) {
+    debug_once_ = !ctx.decode;
+    seed_residual(ctx.tokens);
+  }
 
   std::vector<IndexerSelection> selections;
   selections.reserve(ctx.tokens.size());
