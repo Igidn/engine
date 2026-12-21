@@ -73,6 +73,41 @@ per-token numeric gap that also shows in the smoke suite.
 
 Smoke gate unchanged: 12/15 entries, 45.87% top-1, KL 13.02 (median 11.84).
 
+## Round 9: quantized KV + end-of-generation stop
+
+`kv_dtype` is now honoured by the CUDA KV path (it was parsed, but the cache
+was always fp32). A token row is `k, v, indexer key` as whole 32-element
+blocks of the configured dtype; physical blocks pack 64 rows and pad to the
+4 KiB transport unit, so fetch/demote stay byte copies and the mapped host
+tier uses the same format. One QSA-layer block: 294,912 B fp32, 81,920 B
+q8_0 (3.6x smaller), 45,056 B q4_0 (6.5x).
+
+Golden suites replayed with `--kv-dtype q8_0`, matching the capture
+(llama.cpp was captured with q8_0 KV):
+
+| entry | fp32 KV (Round 8) | q8_0 KV (Round 9) |
+|---|---|---|
+| smoke suite (12 entries, 1005 tokens) | 45.87% top-1, KL 13.02 (median 11.84) | **56.32%**, KL 10.25 (median 0.014) |
+| long-needle-8k | 1/48, KL 24.1 | **48/48**, KL 0.115 |
+| long-needle-32k | 8/8, KL 0.30 | **8/8**, KL 0.401 |
+| long-chat-recall | 20/20, KL 0.003 | **20/20**, KL 0.0066 |
+
+`long-needle-8k` now reproduces the reference stream token for token: its
+1/48 was the fp32-vs-q8_0 KV mismatch, not a paged-attention bug.
+
+Generation stops on the full EOG set: the tokenizer exposes the EOS id plus
+the standard chat markers (`<|endoftext|>`, `<|im_end|>`, ...), and the
+scheduler emits the EOG token then finishes, as llama.cpp does. Before, the
+32K run kept going for 40 tokens after `<|endoftext|>`; with q8_0 KV the 32K
+stream is now exactly the reference's 8 tokens.
+
+Remaining gaps: the per-entry numeric spread is still wide (smoke median KL
+0.014 but mean 10.25; `chat-math-arith` alone flipped its first token under
+q8_0), the memory-budget constants (`10,880`/`5,440` B/token) still describe
+llama.cpp's K+V rows rather than this engine's packed rows (12,240/6,480
+plus block padding), and q4_0 KV is covered by unit tests but not by a
+golden gate.
+
 ## Notes
 
 - The engine's prefill is token-serial (each token re-reads the weights), the
