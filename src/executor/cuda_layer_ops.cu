@@ -1699,6 +1699,15 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
 
   ensure_batch(count);
   hc_mix_batch(layer.attn_hc, count);
+  {
+    const std::string il = std::to_string(ctx.layer);
+    const std::int64_t last = count - 1;
+    dump("hc_input_attn-" + il, residual_ + last * plan_.hc_dim, plan_.hc_dim);
+    dump("hc_norm-" + il, batch_.xn + last * plan_.hc_dim, plan_.hc_dim);
+    dump("hc_gate-" + il, batch_.hc_gate + last * plan_.hc_dim, plan_.hc_dim);
+    dump("hc_inject-" + il, batch_.inject + last * plan_.hc, plan_.hc);
+    dump("hc_mixed-" + il, batch_.mixed + last * plan_.hidden_dim, plan_.hidden_dim);
+  }
   matmul(layer.attention.wq, batch_.mixed, batch_.q_full, count);
   matmul(layer.attention.wk, batch_.mixed, batch_.k, count);
   matmul(layer.attention.wv, batch_.mixed, batch_.v, count);
@@ -1976,6 +1985,15 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
   const std::uint32_t top_k = plan_.top_k;
   ensure_batch(count);
   hc_mix_batch(layer.ffn_hc, count);
+  {
+    const std::string il = std::to_string(ctx.layer);
+    const std::int64_t last = count - 1;
+    dump("hc_input_ffn-" + il, residual_ + last * plan_.hc_dim, plan_.hc_dim);
+    dump("hc_norm-" + il, batch_.xn + last * plan_.hc_dim, plan_.hc_dim);
+    dump("hc_gate-" + il, batch_.hc_gate + last * plan_.hc_dim, plan_.hc_dim);
+    dump("hc_inject-" + il, batch_.inject + last * plan_.hc, plan_.hc);
+    dump("hc_mixed-" + il, batch_.mixed + last * plan_.hidden_dim, plan_.hidden_dim);
+  }
 
   matmul(layer.moe.router, batch_.mixed, batch_.router, count);
   for (std::uint32_t t = 0; t < count; ++t) {
