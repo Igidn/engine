@@ -20,7 +20,9 @@ import json
 import sys
 from pathlib import Path
 
-SMOKE_TOP1_FLOOR = 0.5652
+SMOKE_TOP1_FLOOR = 568 / 1005  # 0.565174: the exact-order engine's best measured
+# value (Round 10), 56.52%. The exact ratio, not the rounded percentage: the
+# baseline build scores exactly this, and a rounded-up 0.5652 fails it.
 
 # KL mean budget per long entry: the measured llama.cpp-on-V100 deviation from
 # the T4 capture (tools/harness/v100_reference.cpp). Update together with the
