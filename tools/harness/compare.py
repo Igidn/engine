@@ -11,7 +11,13 @@ per entry and in aggregate:
   distribution and the engine's, computed over the union of both top-k sets
   with each side's residual mass as one tail bucket (the stored values are
   log-softmax log-probabilities, so the distribution is recoverable up to
-  the top-k truncation).
+  the top-k truncation);
+- ``topk_overlap``: mean fraction of the reference's top-k tokens that the
+  engine also ranks in its top-k.
+
+``teacher_forced`` is copied from engine records that replay the reference's
+own token prefix: their per-position distributions are comparable even when
+the free-running greedy streams diverge.
 
 Engine output is JSONL, one object per entry:
 
@@ -151,6 +157,7 @@ def compare_golden(engine_out: dict[str, dict] | list[dict], golden: list[dict],
     total_tokens = 0
     top1_hits = 0
     divergences: list[float] = []
+    overlaps: list[float] = []
 
     for reference in golden:
         entry_id = reference.get("id")
@@ -169,6 +176,7 @@ def compare_golden(engine_out: dict[str, dict] | list[dict], golden: list[dict],
         compared = min(len(reference_tokens), len(engine_tokens))
 
         entry_divergences = []
+        entry_overlaps = []
         hits = 0
         for index in range(compared):
             ref_token = reference_tokens[index]
@@ -179,16 +187,21 @@ def compare_golden(engine_out: dict[str, dict] | list[dict], golden: list[dict],
             eng_dist = _engine_distribution(eng_token, len(ref_dist))
             if ref_dist and eng_dist:
                 entry_divergences.append(kl_divergence(ref_dist, eng_dist, epsilon))
+                entry_overlaps.append(
+                    len(ref_dist.keys() & eng_dist.keys()) / len(ref_dist))
 
         total_tokens += compared
         top1_hits += hits
         divergences.extend(entry_divergences)
+        overlaps.extend(entry_overlaps)
         per_entry.append({
             "id": entry_id,
             "status": "compared" if compared else "no-common-tokens",
             "tokens": compared,
+            "teacher_forced": bool(engine.get("teacher_forced")),
             "top1_match": hits / compared if compared else None,
             "kl": statistics.fmean(entry_divergences) if entry_divergences else None,
+            "topk_overlap": statistics.fmean(entry_overlaps) if entry_overlaps else None,
             "finish_reason": reference.get("finish_reason"),
             "length_truncated": reference.get("finish_reason") in ("length", "limit"),
         })
@@ -202,6 +215,7 @@ def compare_golden(engine_out: dict[str, dict] | list[dict], golden: list[dict],
         "top1_match": top1_hits / total_tokens if total_tokens else None,
         "kl": statistics.fmean(divergences) if divergences else None,
         "kl_median": statistics.median(divergences) if divergences else None,
+        "topk_overlap": statistics.fmean(overlaps) if overlaps else None,
         "per_entry": per_entry,
     }
 
@@ -216,6 +230,7 @@ def format_summary(result: dict) -> str:
         f"tokens:  {result['tokens']}",
         f"top-1:   {metric(result['top1_match'])}",
         f"KL:      mean {metric(result['kl'])}  median {metric(result['kl_median'])}",
+        f"top-k:   overlap {metric(result['topk_overlap'])}",
     ]
     for entry in result["per_entry"]:
         if entry["status"] == "compared":

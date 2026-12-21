@@ -29,9 +29,9 @@ lands from the capture - the cross-GPU noise floor:
 
 | entry | llama.cpp V100 vs T4 golden | engine (exact build) vs T4 golden |
 |---|---|---|
-| long-needle-8k | 47/48 top-1 (97.9%), KL mean 0.4276, median 0.00035 | 48/48, KL mean 0.108 |
-| long-chat-recall | 20/20, KL mean 0.0070 | 20/20, KL mean 0.0002 |
-| long-needle-32k | 8/8, KL mean 0.4793 | 8/8, KL mean 0.358 |
+| long-needle-8k | 47/48 top-1 (97.9%), KL mean 0.4276, median 0.00035, overlap 0.779167 | 48/48, KL mean 0.108, overlap 0.791667 |
+| long-chat-recall | 20/20, KL mean 0.0070, overlap 0.9075 | 20/20, KL mean 0.0002, overlap 0.925 |
+| long-needle-32k | 8/8, KL mean 0.4793, overlap 0.725 | 8/8, KL mean 0.358, overlap 0.74375 |
 
 llama.cpp's own V100 kernels are *further* from the capture than the engine is
 on all three entries, and flip a token on 8K. That is the empirical case for
@@ -75,19 +75,47 @@ activations, vector loads that give a thread a contiguous chunk.
    measured value (Round 10, 56.52%); a statistical change may not fall below
    it. Smoke KL is reported but not gated (its mean is dominated by near-tie
    entries; the median is the useful number).
-3. Long entries, per entry: top-1 >= **95%** and KL mean <= the V100 oracle's
-   own KL against the capture:
+3. Long entries, per entry, **teacher-forced**: top-1 >= **95%**, KL mean <=
+   the V100 oracle's own KL against the capture, and top-k overlap >= the
+   oracle's:
 
-   | entry | KL mean threshold | basis |
-   |---|---:|---|
-   | long-needle-8k | 0.43 | llama.cpp V100 vs T4 golden, measured above |
-   | long-chat-recall | 0.01 | same |
-   | long-needle-32k | 0.48 | same |
+   | entry | KL mean threshold | top-k overlap floor | basis |
+   |---|---:|---:|---|
+   | long-needle-8k | 0.43 | 0.77 | llama.cpp V100 vs T4 golden, measured above |
+   | long-chat-recall | 0.01 | 0.90 | same |
+   | long-needle-32k | 0.48 | 0.72 | same |
 
    In words: a V100 kernel change may not be further from the T4 capture than
-   llama.cpp itself is on the same V100. If a future oracle run changes these
-   numbers, the table moves with it; the numbers are recorded, not guessed.
+   llama.cpp itself is on the same V100, by KL or by top-k agreement. If a
+   future oracle run changes these numbers, the table moves with it; the
+   numbers are recorded, not guessed. The overlap floors are the oracle's
+   measured values rounded down to two decimals (higher is better, so rounding
+   down is the permissive side, mirroring the KL budgets rounded up).
+
 4. Perf: a same-machine A/B shows an improvement worth keeping.
+
+### Why teacher-forced, not the free-running stream
+
+A free-running greedy stream is chaotic on these entries: the next-token
+distribution is frequently a near tie, so a perturbation of any size (1e-8
+from a split attention, 2.6e-4 from fp16 tensor-core operands, or a KV dtype
+mismatch) can flip one early token. Every later position is then evaluated
+against a different context and the stream diverges completely - the measured
+KL jumps to 20-25 even for kernels that match their own reference to 1e-8.
+That number measures the entry's chaos, not the change's accuracy.
+
+Teacher forcing (`engine --golden ... --teacher-forced`) feeds the golden
+continuation token by token and records, at every position, the logits that
+predicted it. Every compared position therefore has the same context as the
+capture, so top-1, KL and top-k overlap are stable under summation-order
+changes and directly attributable to the kernel. The engine output's
+`token_id` at each position is the model's own argmax given the golden prefix,
+so top-1 still measures prediction accuracy.
+
+The free-running stream is still captured and reported - it is the only check
+that exercises the whole autoregressive loop - but it is **informational**
+(`gate.py` prints it and never fails on it). A teacher-forced report is
+required: a long-suite invocation with no teacher-forced entry fails.
 
 ## Running the gates
 
@@ -99,7 +127,14 @@ python3 tools/harness/compare.py --golden tools/golden/dataset \
   --engine out_smoke.jsonl --report smoke_report.json
 python3 tools/harness/gate.py --suite smoke --report smoke_report.json
 
-# one long entry per process (32K needs the mapped host tier)
+# one long entry per process (32K needs the mapped host tier), teacher-forced
+engine ... --golden tools/golden/dataset --golden-suite long_context \
+  --golden-entry long-needle-8k --teacher-forced --output out_8k_tf.jsonl
+python3 tools/harness/compare.py --golden tools/golden/dataset \
+  --engine out_8k_tf.jsonl --report long8k_tf_report.json
+python3 tools/harness/gate.py --suite long --report long8k_tf_report.json
+
+# the free-running stream on the same build: informational only
 engine ... --golden tools/golden/dataset --golden-suite long_context \
   --golden-entry long-needle-8k --output out_8k.jsonl
 python3 tools/harness/compare.py --golden tools/golden/dataset \

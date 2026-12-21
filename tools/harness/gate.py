@@ -5,12 +5,14 @@ Reads the JSON written by ``compare.py --report`` and enforces, per
 ``tools/harness/gate_policy.md``:
 
 - ``--suite smoke``: aggregate top-1 >= 0.5652 (the exact-order floor).
-- ``--suite long``: per entry top-1 >= 0.95 and KL mean <= the V100 oracle
-  threshold for that entry.
+- ``--suite long``: per teacher-forced entry top-1 >= 0.95, KL mean <= the
+  V100 oracle threshold for that entry, and top-k overlap >= the oracle's.
+  Free-running entries are informational only: their greedy streams are
+  chaotic under any perturbation.
 
-Exit status is non-zero when a gate fails or when no entry was compared.
-Missing entries (not run in this invocation) are reported but only fail with
-``--require-all``.
+Exit status is non-zero when a gate fails or when no teacher-forced entry was
+compared. Missing entries (not run in this invocation) are reported but only
+fail with ``--require-all``.
 """
 
 from __future__ import annotations
@@ -34,6 +36,15 @@ LONG_KL_BUDGET = {
 }
 LONG_TOP1_FLOOR = 0.95
 
+# Top-k overlap floor per long entry: the measured overlap of the V100 oracle
+# (llama.cpp on the V100, teacher-forced) with the T4 capture, rounded down to
+# two decimals. Higher is better, so rounding down is the permissive side.
+LONG_OVERLAP_FLOOR = {
+    "long-needle-8k": 0.77,   # oracle 0.779167
+    "long-chat-recall": 0.90,  # oracle 0.9075
+    "long-needle-32k": 0.72,   # oracle 0.725
+}
+
 
 def check_smoke(report: dict) -> list[str]:
     failures = []
@@ -47,14 +58,20 @@ def check_smoke(report: dict) -> list[str]:
 
 def check_long(report: dict) -> list[str]:
     failures = []
-    compared = 0
+    teacher_forced = 0
     for entry in report.get("per_entry", []):
         entry_id = entry.get("id")
         if entry.get("status") != "compared":
             continue
-        compared += 1
         top1 = entry.get("top1_match")
         kl = entry.get("kl")
+        overlap = entry.get("topk_overlap")
+        if not entry.get("teacher_forced"):
+            print(f"info {entry_id}: free-running stream top-1 "
+                  f"{'n/a' if top1 is None else f'{top1:.4f}'}, KL "
+                  f"{'n/a' if kl is None else f'{kl:.4f}'} (not gated)")
+            continue
+        teacher_forced += 1
         if top1 is None or top1 < LONG_TOP1_FLOOR:
             failures.append(
                 f"{entry_id}: top-1 {top1 if top1 is None else f'{top1:.4f}'} "
@@ -65,8 +82,16 @@ def check_long(report: dict) -> list[str]:
         elif kl is None or kl > budget:
             failures.append(
                 f"{entry_id}: KL mean {kl if kl is None else f'{kl:.4f}'} > budget {budget:.2f}")
-    if compared == 0:
-        failures.append("long: no entry compared")
+        overlap_floor = LONG_OVERLAP_FLOOR.get(entry_id)
+        if overlap_floor is None:
+            failures.append(f"{entry_id}: no top-k overlap floor documented for this entry")
+        elif overlap is None or overlap < overlap_floor:
+            failures.append(
+                f"{entry_id}: top-k overlap "
+                f"{overlap if overlap is None else f'{overlap:.4f}'} "
+                f"< floor {overlap_floor:.2f}")
+    if teacher_forced == 0:
+        failures.append("long: no teacher-forced entry compared")
     return failures
 
 
@@ -86,6 +111,8 @@ def main(argv: list[str] | None = None) -> int:
         for entry in report.get("per_entry", []):
             if entry.get("status") != "compared":
                 failures.append(f"{entry.get('id')}: missing")
+            elif not entry.get("teacher_forced"):
+                failures.append(f"{entry.get('id')}: not teacher-forced")
 
     for entry in report.get("per_entry", []):
         if entry.get("status") != "compared":
