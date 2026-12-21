@@ -244,13 +244,14 @@ __global__ void moe_prefix_sum_kernel(const int* counts, int* offsets, int* curs
 }
 
 __global__ void moe_scatter_assignments_kernel(const std::uint32_t* ids,
-                                               const int* offsets, int* cursor,
-                                               int* assignments, int total) {
+                                               int* cursor, int* assignments,
+                                               int total) {
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
        i += blockDim.x * gridDim.x) {
     const int expert = static_cast<int>(ids[i]);
-    const int position = atomicAdd(&cursor[expert], 1);
-    assignments[offsets[expert] + position] = i;
+    // cursor starts at each expert's offset, so the atomic result is the
+    // assignment's final position in sorted order.
+    assignments[atomicAdd(&cursor[expert], 1)] = i;
   }
 }
 
@@ -2330,9 +2331,8 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
                                               batch_.expert_offsets,
                                               batch_.expert_cursor, experts);
   moe_scatter_assignments_kernel<<<(assignments + kThreads - 1) / kThreads, kThreads, 0,
-                                   stream_>>>(batch_.expert_ids, batch_.expert_offsets,
-                                              batch_.expert_cursor, batch_.assignments,
-                                              assignments);
+                                   stream_>>>(batch_.expert_ids, batch_.expert_cursor,
+                                              batch_.assignments, assignments);
   dump("dbg_ids_all-" + std::to_string(ctx.layer),
        reinterpret_cast<const float*>(batch_.expert_ids), count * top_k);
   dump("dbg_assignments_early-" + std::to_string(ctx.layer),
