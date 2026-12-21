@@ -714,6 +714,30 @@ __global__ void moe_row_kernel(const Block* weights, const float* x,
   }
 }
 
+// Fused gate+up row: both dots run in the same block, so the gate activation
+// never round-trips through global memory and the pair costs one launch. The
+// arithmetic per dot is identical to two moe_row_kernel launches, so the
+// activation is bit-identical to the split gate-then-silu(up) path.
+template <typename Block>
+__global__ void moe_row_pair_kernel(const Block* gate_weights,
+                                    const Block* up_weights, const float* x,
+                                    const std::uint32_t* ids, float* act, int rows,
+                                    int cols) {
+  __shared__ float scratch[kThreads];
+  const int slot = blockIdx.x / rows;
+  const int row = blockIdx.x % rows;
+  const int blocks_per_row = cols / static_cast<int>(BlockTraits<Block>::kElements);
+  const std::int64_t expert_base =
+      (ids != nullptr ? static_cast<std::int64_t>(ids[slot]) : 0) * rows * blocks_per_row;
+  const std::int64_t row_offset =
+      expert_base + static_cast<std::int64_t>(row) * blocks_per_row;
+  const float gate = row_dot(gate_weights + row_offset, x, cols, scratch);
+  const float value = row_dot(up_weights + row_offset, x, cols, scratch);
+  if (threadIdx.x == 0)
+    act[static_cast<std::int64_t>(slot) * rows + row] =
+        (gate / (1.0f + expf(-gate))) * value;
+}
+
 // Down projection of every routed expert into per-slot buffers; the caller
 // reduces them in slot order. Same conventions as moe_row_kernel.
 template <typename Block>
@@ -753,6 +777,42 @@ void launch_row(const std::uint8_t* weights, const float* x, const std::uint32_t
                 cudaStream_t stream) {
   moe_row_kernel<Block><<<slots * rows, kThreads, 0, stream>>>(
       reinterpret_cast<const Block*>(weights), x, ids, act, rows, cols, multiply_silu);
+}
+
+template <typename Block>
+void launch_row_pair(const std::uint8_t* gate, const std::uint8_t* up, const float* x,
+                     const std::uint32_t* ids, float* act, int rows, int cols,
+                     int slots, cudaStream_t stream) {
+  moe_row_pair_kernel<Block><<<slots * rows, kThreads, 0, stream>>>(
+      reinterpret_cast<const Block*>(gate), reinterpret_cast<const Block*>(up), x, ids,
+      act, rows, cols);
+}
+
+void launch_row_pair_dispatch(GgufType type, const std::uint8_t* gate,
+                              const std::uint8_t* up, const float* x,
+                              const std::uint32_t* ids, float* act, int rows, int cols,
+                              int slots, cudaStream_t stream) {
+  switch (type) {
+    case GgufType::Q4_0: launch_row_pair<BlockQ4_0>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::Q4_1: launch_row_pair<BlockQ4_1>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::Q5_0: launch_row_pair<BlockQ5_0>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::Q5_1: launch_row_pair<BlockQ5_1>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::Q8_0: launch_row_pair<BlockQ8_0>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::IQ4_NL: launch_row_pair<BlockIQ4Nl>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::Q4_K: launch_row_pair<BlockQ4K>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::Q5_K: launch_row_pair<BlockQ5K>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::Q6_K: launch_row_pair<BlockQ6K>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::IQ2_XXS: launch_row_pair<BlockIQ2Xxs>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::IQ2_XS: launch_row_pair<BlockIQ2Xs>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::IQ2_S: launch_row_pair<BlockIQ2S>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::IQ3_S: launch_row_pair<BlockIQ3S>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::IQ4_XS: launch_row_pair<BlockIQ4Xs>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::BF16: launch_row_pair<BlockBF16>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    case GgufType::F32: launch_row_pair<BlockF32>(gate, up, x, ids, act, rows, cols, slots, stream); return;
+    default:
+      throw std::invalid_argument("cuda backend: unsupported MoE gate/up type " +
+                                  std::string(to_string(type)));
+  }
 }
 
 template <typename Block>
@@ -845,7 +905,14 @@ void launch_moe_stack(GgufType gate_type, GgufType up_type, GgufType down_type,
                       const std::uint8_t* down, const float* x,
                       const std::uint32_t* ids, float* act, float* down_out,
                       int ff, int hidden, int slots, cudaStream_t stream) {
-  switch (gate_type) {
+  // Gate and up share a quant type in the shipped model, so one block can
+  // compute both dots and write silu(gate) * up directly; the result is
+  // bit-identical to the split launches. Mixed types keep the split path.
+  const bool fused = gate_type == up_type;
+  if (fused)
+    launch_row_pair_dispatch(gate_type, gate, up, x, ids, act, ff, hidden, slots,
+                             stream);
+  if (!fused) switch (gate_type) {
     case GgufType::Q4_0: launch_row<BlockQ4_0>(gate, x, ids, act, ff, hidden, slots, false, stream); break;
     case GgufType::Q4_1: launch_row<BlockQ4_1>(gate, x, ids, act, ff, hidden, slots, false, stream); break;
     case GgufType::Q5_0: launch_row<BlockQ5_0>(gate, x, ids, act, ff, hidden, slots, false, stream); break;
@@ -866,7 +933,7 @@ void launch_moe_stack(GgufType gate_type, GgufType up_type, GgufType down_type,
       throw std::invalid_argument("cuda backend: unsupported MoE gate type " +
                                   std::string(to_string(gate_type)));
   }
-  switch (up_type) {
+  if (!fused) switch (up_type) {
     case GgufType::Q4_0: launch_row<BlockQ4_0>(up, x, ids, act, ff, hidden, slots, true, stream); break;
     case GgufType::Q4_1: launch_row<BlockQ4_1>(up, x, ids, act, ff, hidden, slots, true, stream); break;
     case GgufType::Q5_0: launch_row<BlockQ5_0>(up, x, ids, act, ff, hidden, slots, true, stream); break;
