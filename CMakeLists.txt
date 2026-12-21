@@ -281,6 +281,11 @@ if(BUILD_TESTING)
         target_link_libraries(staged_fetch_test PRIVATE engine_kv CUDA::cudart)
         add_test(NAME staged_fetch_test COMMAND staged_fetch_test)
         set_tests_properties(staged_fetch_test PROPERTIES LABELS gpu)
+
+        add_executable(kv_quant_test tests/kv/test_kv_quant.cu)
+        target_link_libraries(kv_quant_test PRIVATE engine_kv engine_gguf CUDA::cudart)
+        add_test(NAME kv_quant_test COMMAND kv_quant_test)
+        set_tests_properties(kv_quant_test PROPERTIES LABELS gpu)
     endif()
 
     add_executable(quant_types_test tests/kernels/test_quant_types.cpp)
