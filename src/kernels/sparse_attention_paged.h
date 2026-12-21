@@ -20,24 +20,20 @@
 namespace engine {
 
 // Attention split geometry (sparse_attention_paged.cu): the score pass of one
-// query head runs in up to kAttnSplitGroups blocks; the value pass is split
-// over kValueSplitGroups token ranges per head (Tier S: the weighted V sum is
-// re-associated across groups).
+// query head runs in up to kAttnSplitGroups blocks; the value pass stays in one
+// block per head to keep the summation order.
 inline constexpr int kAttnSplitGroups = 16;
-inline constexpr int kValueSplitGroups = 16;
 
 // Floats of scratch paged_sparse_attn needs: decoded K and V of the attended
-// tokens (2 * kv_heads * max attended * head_dim), the per-head score buffer
-// (q_heads * max attended), then the value pass's per-group partial sums
-// (q_heads * kValueSplitGroups * head_dim).
+// tokens (2 * kv_heads * max attended * head_dim) followed by the per-head
+// score buffer (q_heads * max attended).
 inline std::uint64_t paged_sparse_attn_scratch_floats(std::uint32_t q_heads,
                                                      std::uint32_t kv_heads,
                                                      std::uint32_t head_dim) {
   const std::uint64_t attended =
       static_cast<std::uint64_t>(kTopIndexerBlocks) * kIndexerBlockTokens +
       kIndexerBlockTokens;
-  return 2 * kv_heads * attended * head_dim + q_heads * attended +
-         static_cast<std::uint64_t>(q_heads) * kValueSplitGroups * head_dim;
+  return 2 * kv_heads * attended * head_dim + q_heads * attended;
 }
 
 // Host reference: resolves every token through the block table, dequantizes
