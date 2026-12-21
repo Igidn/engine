@@ -1,17 +1,17 @@
 // Paged sparse attention: same softmax as the contiguous op, but every token's
 // KV row is resolved through the block table (GPU pool or mapped host tier)
 // and decoded from the configured KV dtype (q8_0 / q4_0) on the fly.
-// sm70: no cp.async/TMA; scalar loads, one block per query head.
+// sm70: no cp.async/TMA; scalar loads with one block per query head.
 //
 // The query heads of one KV head all read the same rows, so the rows are
 // decoded once into a dense scratch ([kv_heads][count][head_dim] for K and V)
-// and the per-head attention math reads plain floats.
+// and the per-head attention math reads plain floats. Every product and every
+// partial sum is evaluated in the same order as a single-block kernel would,
+// so results are bit-identical to it.
 //
-// The attention is split over the attended tokens: one block per (head, token
-// group) keeps a running max, sum and value accumulator for its slice (flash
-// attention with online softmax), and a combine kernel merges the slices with
-// the exp(max_g - max) rescale. Two sub-groups per block halve the serial
-// value chain again.
+// The score pass (one serial dot per attended token) is spread over up to
+// kAttnSplitGroups blocks per head; the max/exp/sum/normalize and the value
+// pass stay in one block per head, in the original order.
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -27,10 +27,11 @@ namespace engine {
 namespace {
 
 constexpr int kThreads = 256;
+constexpr int kMaxAttended =
+    static_cast<int>(kTopIndexerBlocks * kIndexerBlockTokens + kIndexerBlockTokens);
 
-// Tokens per group: enough groups to fill the SMs, and never so few tokens per
-// group that the per-block reductions dominate.
-constexpr int kMinTokensPerGroup = 64;
+// Attended tokens per score block: enough blocks to fill the SMs.
+constexpr int kMinTokensPerBlock = 64;
 
 struct SelectionParams {
   int n_blocks;
@@ -49,30 +50,34 @@ int attended_count(const SelectionParams& selection, int seq_len) {
   return count;
 }
 
+// Block-wide max/sum over the first `count` entries of `values`.
+template <typename Op>
+__device__ float block_reduce(float* values, int count, float initial, Op op) {
+  __shared__ float warp_sums[kThreads / 32];
+  float local = initial;
+  for (int i = threadIdx.x; i < count; i += blockDim.x) local = op(local, values[i]);
+  for (int stride = 16; stride > 0; stride /= 2)
+    local = op(local, __shfl_down_sync(0xffffffffu, local, stride));
+  if (threadIdx.x % 32 == 0) warp_sums[threadIdx.x / 32] = local;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    local = threadIdx.x < blockDim.x / 32 ? warp_sums[threadIdx.x] : initial;
+    for (int stride = 16; stride > 0; stride /= 2)
+      local = op(local, __shfl_down_sync(0xffffffffu, local, stride));
+    if (threadIdx.x == 0) warp_sums[0] = local;
+  }
+  __syncthreads();
+  const float result = warp_sums[0];
+  __syncthreads();
+  return result;
+}
+
 struct MaxOp {
   __device__ float operator()(float a, float b) const { return fmaxf(a, b); }
 };
 struct AddOp {
   __device__ float operator()(float a, float b) const { return a + b; }
 };
-
-// Reduction over the `width` threads of one sub-group (a multiple of 32). All
-// sub-groups of the block run the same barrier sequence, so __syncthreads is
-// safe. `scratch` is this sub-group's own slice of at least width/32 floats.
-template <typename Op>
-__device__ float subgroup_reduce(float* scratch, float value, int width, Op op) {
-  for (int stride = 16; stride > 0; stride /= 2)
-    value = op(value, __shfl_down_sync(0xffffffffu, value, stride));
-  const int lane = threadIdx.x % 32;
-  const int within = threadIdx.x % width;
-  const int warps = width / 32;
-  if (lane == 0) scratch[within / 32] = value;
-  __syncthreads();
-  float total = scratch[0];
-  for (int w = 1; w < warps; ++w) total = op(total, scratch[w]);
-  __syncthreads();
-  return total;
-}
 
 // One block per (token tile, KV head): decode the tile's K and V slices into
 // the dense scratch. Codec is KvCodecQ8_0 or KvCodecQ4_0. A tile of tokens per
@@ -114,117 +119,59 @@ __global__ void gather_selected_kv_kernel(const BlockTableEntry* table,
   }
 }
 
-// One block per (query head, token group). Each thread owns a few query dims
-// of one sub-group; the score pass assigns one attended token per thread at a
-// time (the dot is serial over the dims), and the value pass keeps one
-// accumulator per owned dim over the sub-group's tokens.
-__global__ void paged_sparse_attn_split_kernel(
-    const float* q, int count, int chunk, int groups, int q_heads, int kv_heads,
-    int head_dim, const float* k_scratch, const float* v_scratch, float* part_acc,
-    float* part_m, float* part_s) {
+// One block per (query head, token group): the serial per-token dot products of
+// one head's attended tokens, written to the [q_heads][count] score buffer. The
+// dot is scalar and in dimension order, exactly as the single-block kernel.
+__global__ void paged_sparse_attn_score_kernel(const float* q, int count,
+                                               int q_heads, int kv_heads, int head_dim,
+                                               const float* k_scratch, float* scores) {
   const int head = blockIdx.x;
+  const int groups = gridDim.y;
   const int group = blockIdx.y;
   const int group_heads = q_heads / kv_heads;
   const int kv_head = head / group_heads;
-  const int width = blockDim.x / kAttnSubGroups;
-  const int sub = threadIdx.x / width;
-  const int lane = threadIdx.x % width;
-
+  const int chunk = (count + groups - 1) / groups;
   const int first = group * chunk;
-  if (first >= count) return;
   const int last = min(count, first + chunk);
-  const int len = last - first;
-  const int start = first + (sub * len) / kAttnSubGroups;
-  const int end = first + ((sub + 1) * len) / kAttnSubGroups;
-
-  extern __shared__ float scores[];  // chunk floats, indexed by i - first
-  __shared__ float reduce_scratch[kAttnSubGroups * 8];
-
   const float* k_base =
       k_scratch + static_cast<std::int64_t>(kv_head) * count * head_dim;
-  const float* v_base =
-      v_scratch + static_cast<std::int64_t>(kv_head) * count * head_dim;
   const float* query = q + head * head_dim;
   const float scale = rsqrtf(static_cast<float>(head_dim));
-  const bool vectorized =
-      head_dim % 4 == 0 &&
-      ((reinterpret_cast<std::uintptr_t>(k_base) |
-        reinterpret_cast<std::uintptr_t>(query)) & 15u) == 0;
-
-  for (int i = start + lane; i < end; i += width) {
+  for (int i = first + threadIdx.x; i < last; i += blockDim.x) {
     const float* key = k_base + static_cast<std::int64_t>(i) * head_dim;
     float dot = 0.0f;
-    if (vectorized) {
-      const float4* key4 = reinterpret_cast<const float4*>(key);
-      const float4* query4 = reinterpret_cast<const float4*>(query);
-      for (int d = 0; d < head_dim / 4; ++d) {
-        const float4 k = key4[d];
-        const float4 v = query4[d];
-        dot += k.x * v.x + k.y * v.y + k.z * v.z + k.w * v.w;
-      }
-    } else {
-      for (int d = 0; d < head_dim; ++d) dot += query[d] * key[d];
-    }
-    scores[i - first] = dot * scale;
-  }
-
-  float local_max = -CUDART_INF_F;
-  for (int i = start + lane; i < end; i += width)
-    local_max = fmaxf(local_max, scores[i - first]);
-  const float max = subgroup_reduce(reduce_scratch + sub * 8, local_max, width, MaxOp{});
-
-  float local_sum = 0.0f;
-  for (int i = start + lane; i < end; i += width) {
-    const float p = expf(scores[i - first] - max);
-    scores[i - first] = p;
-    local_sum += p;
-  }
-  const float sum = subgroup_reduce(reduce_scratch + sub * 8, local_sum, width, AddOp{});
-
-  const int part = (head * groups + group) * kAttnSubGroups + sub;
-  for (int d = lane; d < head_dim; d += width) {
-    float acc = 0.0f;
-    for (int i = start; i < end; ++i)
-      acc += scores[i - first] * v_base[static_cast<std::int64_t>(i) * head_dim + d];
-    part_acc[static_cast<std::int64_t>(part) * head_dim + d] = acc;
-  }
-  if (lane == 0) {
-    part_m[part] = max;
-    part_s[part] = sum;
+    for (int d = 0; d < head_dim; ++d) dot += query[d] * key[d];
+    scores[static_cast<std::int64_t>(head) * count + i] = dot * scale;
   }
 }
 
-// One block per query head: merge the token groups with the online-softmax
-// rescale. weights[p] = exp(max_p - max), out = sum_p acc_p * weights[p] / sum.
-__global__ void paged_sparse_attn_combine_kernel(int groups, int head_dim,
-                                                 const float* part_acc,
-                                                 const float* part_m,
-                                                 const float* part_s, float* out) {
+// One block per query head: max, exp, sum, normalize and the value pass over
+// the attended tokens, in the original order. The per-token scores come from
+// the score kernel; each thread only reduces the entries it wrote.
+__global__ void paged_sparse_attn_value_kernel(const float* scores_in, int count,
+                                               int q_heads, int kv_heads, int head_dim,
+                                               const float* v_scratch, float* out) {
   const int head = blockIdx.x;
-  const int parts = groups * kAttnSubGroups;
-  const float* head_acc = part_acc + static_cast<std::int64_t>(head) * parts * head_dim;
-  const float* head_m = part_m + head * parts;
-  const float* head_s = part_s + head * parts;
-  extern __shared__ float weights[];  // parts weights + the inverse total
+  const int group_heads = q_heads / kv_heads;
+  const int kv_head = head / group_heads;
+  __shared__ float scores[kMaxAttended];
 
-  if (threadIdx.x == 0) {
-    float max = -CUDART_INF_F;
-    for (int p = 0; p < parts; ++p) max = fmaxf(max, head_m[p]);
-    float total = 0.0f;
-    for (int p = 0; p < parts; ++p) {
-      const float w = head_m[p] == -CUDART_INF_F ? 0.0f : expf(head_m[p] - max);
-      weights[p] = w;
-      total += head_s[p] * w;
-    }
-    weights[parts] = total > 0.0f ? 1.0f / total : 0.0f;
-  }
+  const float* v_base =
+      v_scratch + static_cast<std::int64_t>(kv_head) * count * head_dim;
+  const float* head_scores = scores_in + static_cast<std::int64_t>(head) * count;
+  for (int i = threadIdx.x; i < count; i += blockDim.x) scores[i] = head_scores[i];
+
+  const float best = block_reduce(scores, count, -CUDART_INF_F, MaxOp{});
+  for (int i = threadIdx.x; i < count; i += blockDim.x) scores[i] = expf(scores[i] - best);
+  const float total = block_reduce(scores, count, 0.0f, AddOp{});
+  for (int i = threadIdx.x; i < count; i += blockDim.x) scores[i] /= total;
   __syncthreads();
 
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
     float acc = 0.0f;
-    for (int p = 0; p < parts; ++p)
-      acc += head_acc[static_cast<std::int64_t>(p) * head_dim + d] * weights[p];
-    out[head * head_dim + d] = acc * weights[parts];
+    for (int i = 0; i < count; ++i)
+      acc += scores[i] * v_base[static_cast<std::int64_t>(i) * head_dim + d];
+    out[head * head_dim + d] = acc;
   }
 }
 
@@ -292,24 +239,14 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
           static_cast<int>(seq_len), count, head_dim_int, scratch, v_scratch);
     }
 
-    const int groups =
-        std::max(1, std::min(kAttnSplitGroups, count / kMinTokensPerGroup));
-    const int chunk = (count + groups - 1) / groups;
-    const int parts = groups * kAttnSubGroups;
-    float* part_acc = v_scratch + static_cast<std::int64_t>(kv_heads_int) * count * head_dim_int;
-    float* part_m = part_acc + static_cast<std::int64_t>(q_heads_int) * parts * head_dim_int;
-    float* part_s = part_m + static_cast<std::int64_t>(q_heads_int) * parts;
-
-    const dim3 attn_grid(q_heads, static_cast<unsigned>(groups));
-    paged_sparse_attn_split_kernel<<<attn_grid, kThreads,
-                                    static_cast<std::size_t>(chunk) * sizeof(float),
-                                    cuda_stream>>>(
-        q, count, chunk, groups, q_heads_int, kv_heads_int, head_dim_int, scratch,
-        v_scratch, part_acc, part_m, part_s);
-    paged_sparse_attn_combine_kernel<<<q_heads_int, 128,
-                                      static_cast<std::size_t>(parts + 1) * sizeof(float),
-                                      cuda_stream>>>(groups, head_dim_int, part_acc,
-                                                     part_m, part_s, out);
+    const int groups = std::max(1, std::min(kAttnSplitGroups, count / kMinTokensPerBlock));
+    float* scores =
+        v_scratch + static_cast<std::int64_t>(kv_heads_int) * count * head_dim_int;
+    const dim3 score_grid(q_heads, static_cast<unsigned>(groups));
+    paged_sparse_attn_score_kernel<<<score_grid, kThreads, 0, cuda_stream>>>(
+        q, count, q_heads_int, kv_heads_int, head_dim_int, scratch, scores);
+    paged_sparse_attn_value_kernel<<<q_heads_int, kThreads, 0, cuda_stream>>>(
+        scores, count, q_heads_int, kv_heads_int, head_dim_int, v_scratch, out);
   } else if (cudaMemsetAsync(out, 0, static_cast<std::size_t>(q_heads) * head_dim *
                                            sizeof(float), cuda_stream) != cudaSuccess) {
     cudaGetLastError();

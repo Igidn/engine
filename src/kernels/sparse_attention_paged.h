@@ -19,25 +19,21 @@
 
 namespace engine {
 
-// Attention split geometry (sparse_attention_paged.cu): the attended tokens of
-// one query head are spread over up to kAttnSplitGroups blocks, and each block
-// runs kAttnSubGroups independent token sub-groups.
+// Attention split geometry (sparse_attention_paged.cu): the score pass of one
+// query head runs in up to kAttnSplitGroups blocks; the value pass stays in one
+// block per head to keep the summation order.
 inline constexpr int kAttnSplitGroups = 16;
-inline constexpr int kAttnSubGroups = 2;
 
 // Floats of scratch paged_sparse_attn needs: decoded K and V of the attended
-// tokens (2 * kv_heads * max attended * head_dim) followed by the split
-// attention partials (accumulator, max and sum per (head, group, sub-group)).
+// tokens (2 * kv_heads * max attended * head_dim) followed by the per-head
+// score buffer (q_heads * max attended).
 inline std::uint64_t paged_sparse_attn_scratch_floats(std::uint32_t q_heads,
                                                      std::uint32_t kv_heads,
                                                      std::uint32_t head_dim) {
   const std::uint64_t attended =
       static_cast<std::uint64_t>(kTopIndexerBlocks) * kIndexerBlockTokens +
       kIndexerBlockTokens;
-  const std::uint64_t parts =
-      static_cast<std::uint64_t>(kAttnSplitGroups) * kAttnSubGroups;
-  return 2 * kv_heads * attended * head_dim + q_heads * parts * head_dim +
-         2 * q_heads * parts;
+  return 2 * kv_heads * attended * head_dim + q_heads * attended;
 }
 
 // Host reference: resolves every token through the block table, dequantizes

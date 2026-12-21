@@ -27,6 +27,13 @@ namespace engine {
 // ---------------------------------------------------------------- fp16
 
 ENGINE_HD inline float half_to_float(std::uint16_t half) {
+#if defined(__CUDA_ARCH__)
+  // Hardware widening conversion: exact, and one instruction instead of the
+  // bit manipulation below (this runs per element in every dequant path).
+  float result;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(result) : "h"(half));
+  return result;
+#else
   const std::uint32_t sign = static_cast<std::uint32_t>(half & 0x8000u) << 16;
   const std::uint32_t exponent = (half >> 10) & 0x1fu;
   std::uint32_t mantissa = half & 0x3ffu;
@@ -49,9 +56,6 @@ ENGINE_HD inline float half_to_float(std::uint16_t half) {
   } else {
     bits = sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
   }
-#if defined(__CUDA_ARCH__)
-  return __int_as_float(static_cast<int>(bits));
-#else
   return std::bit_cast<float>(bits);
 #endif
 }

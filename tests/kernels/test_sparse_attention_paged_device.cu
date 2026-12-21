@@ -97,19 +97,30 @@ engine::IndexerSelection selection_for(std::uint32_t seq_len,
     selection.layer = 0;
     if (seq_len % engine::kIndexerBlockTokens != 0)
         selection.partial_block = engine::indexer_block_for_token(seq_len - 1);
-    const std::uint32_t keep =
-        std::min<std::uint32_t>(blocks, seq_len / engine::kIndexerBlockTokens);
+    const std::uint32_t available = seq_len / engine::kIndexerBlockTokens;
+    const std::uint32_t keep = std::min<std::uint32_t>(blocks, available);
     selection.block_ids.resize(keep);
     std::iota(selection.block_ids.begin(), selection.block_ids.end(),
               engine::IndexerBlockId{0});
     return selection;
 }
 
+// Production-shaped selection: 512 of the 2048 blocks, scattered, no partial
+// block (8192 is a multiple of the indexer block size).
+engine::IndexerSelection scattered_selection(std::uint32_t seq_len) {
+    engine::IndexerSelection selection;
+    selection.layer = 0;
+    const std::uint32_t available = seq_len / engine::kIndexerBlockTokens;
+    for (engine::IndexerBlockId block = 0;
+         block < available && selection.block_ids.size() < engine::kTopIndexerBlocks;
+         block += 4)
+        selection.block_ids.push_back(block);
+    return selection;
+}
+
 void run_case(engine::KvDtype dtype, const Geometry& geometry,
-              std::uint32_t selected_blocks) {
+              const engine::IndexerSelection& selection) {
     Fixture fixture(dtype, geometry);
-    const engine::IndexerSelection selection =
-        selection_for(fixture.seq_len, selected_blocks);
 
     std::vector<float> q(static_cast<std::size_t>(geometry.q_heads) * geometry.head_dim);
     for (std::size_t i = 0; i < q.size(); ++i)
@@ -157,7 +168,7 @@ void run_case(engine::KvDtype dtype, const Geometry& geometry,
         "max |device - reference| = %.3e\n",
         dtype == engine::KvDtype::Q8_0 ? "q8_0" : "q4_0", geometry.tokens,
         geometry.q_heads, geometry.kv_heads, geometry.head_dim,
-        selected_blocks, worst);
+        static_cast<std::uint32_t>(selection.block_ids.size()), worst);
     CHECK(worst < 1e-4f);
 
     cudaFree(device_q);
@@ -173,13 +184,15 @@ int main() {
     for (const engine::KvDtype dtype :
          {engine::KvDtype::Q8_0, engine::KvDtype::Q4_0}) {
         // Few tokens: one token group, empty sub-groups inside the block.
-        run_case(dtype, {70, 4, 1, 32}, 17);
+        run_case(dtype, {70, 4, 1, 32}, selection_for(70, 17));
         // A handful of groups with an uneven split.
-        run_case(dtype, {600, 4, 1, 32}, 150);
+        run_case(dtype, {600, 4, 1, 32}, selection_for(600, 150));
         // Full split, two KV heads, partial last block.
-        run_case(dtype, {1201, 8, 2, 32}, 400);
+        run_case(dtype, {1201, 8, 2, 32}, selection_for(1201, 400));
         // Full split at the production head width.
-        run_case(dtype, {2049, 16, 2, 128}, 512);
+        run_case(dtype, {2049, 16, 2, 128}, selection_for(2049, 512));
+        // Production shape: 8K sequence, 512 scattered blocks, no partial.
+        run_case(dtype, {8192, 16, 2, 128}, scattered_selection(8192));
     }
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
