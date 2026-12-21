@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "kernels/kv_quant.h"
 #include "kernels/sparse_attention.h"
 
 namespace engine {
@@ -25,19 +26,21 @@ __device__ void block_sum(float* reduction, float value) {
   }
 }
 
-__device__ const float* token_row(const BlockTableEntry* table,
-                                  const float* gpu_pool, const float* host_pool,
-                                  std::uint64_t block_floats, int row_floats,
-                                  int token) {
+__device__ const std::uint8_t* token_row(const BlockTableEntry* table,
+                                        const std::uint8_t* gpu_pool,
+                                        const std::uint8_t* host_pool,
+                                        std::uint64_t block_bytes, KvRowLayout rows,
+                                        int token) {
   const BlockTableEntry entry = table[token / static_cast<int>(kPhysicalBlockTokens)];
-  const float* base = entry.tier == BlockTier::Gpu ? gpu_pool : host_pool;
-  return base + entry.physical_slot * block_floats +
-         static_cast<std::uint64_t>(token % kPhysicalBlockTokens) * row_floats;
+  const std::uint8_t* base = entry.tier == BlockTier::Gpu ? gpu_pool : host_pool;
+  return base + entry.physical_slot * block_bytes +
+         static_cast<std::uint64_t>(token % kPhysicalBlockTokens) * rows.row_bytes();
 }
 
+template <typename Codec>
 __global__ void indexer_pool_kernel(
-    const BlockTableEntry* table, const float* gpu_pool, const float* host_pool,
-    std::uint64_t block_floats, int row_floats, int indexer_offset,
+    const BlockTableEntry* table, const std::uint8_t* gpu_pool,
+    const std::uint8_t* host_pool, std::uint64_t block_bytes, KvRowLayout rows,
     const float* k_norm, int dim, int rope_dims, float theta, float epsilon,
     float* pooled) {
   const int block = blockIdx.x;
@@ -48,10 +51,9 @@ __global__ void indexer_pool_kernel(
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
     float sum = 0.0f;
     for (int member = 0; member < static_cast<int>(kIndexerBlockTokens); ++member) {
-      const float* row =
-          token_row(table, gpu_pool, host_pool, block_floats, row_floats,
-                    first + member) + indexer_offset;
-      sum += row[d];
+      const std::uint8_t* row =
+          token_row(table, gpu_pool, host_pool, block_bytes, rows, first + member);
+      sum += Codec::element(row, rows.indexer_offset() + static_cast<std::uint32_t>(d));
     }
     key[d] = sum / static_cast<float>(kIndexerBlockTokens);
   }
@@ -104,26 +106,35 @@ __global__ void indexer_score_kernel(const float* q, const float* pooled,
 
 }  // namespace
 
-void indexer_pool_paged(const BlockTableEntry* table, const float* gpu_pool,
-                        const float* host_pool, std::uint64_t block_floats,
-                        std::uint32_t row_floats, std::uint32_t indexer_offset,
-                        std::uint32_t n_blocks, const float* k_norm,
-                        std::uint32_t dim, std::uint32_t rope_dims, float theta,
-                        float epsilon, float* pooled, void* stream) {
+void indexer_pool_paged(const BlockTableEntry* table, const std::uint8_t* gpu_pool,
+                        const std::uint8_t* host_pool, std::uint64_t block_bytes,
+                        const KvRowLayout& rows, std::uint32_t n_blocks,
+                        const float* k_norm, std::uint32_t dim, std::uint32_t rope_dims,
+                        float theta, float epsilon, float* pooled, void* stream) {
   if (n_blocks == 0) return;
   if (table == nullptr || gpu_pool == nullptr || k_norm == nullptr ||
       pooled == nullptr)
     throw std::invalid_argument("indexer_pool_paged: null buffer");
+  rows.validate();
   if (dim == 0 || dim > static_cast<std::uint32_t>(kThreads))
     throw std::invalid_argument("indexer_pool_paged: unsupported dim");
-  if (indexer_offset + dim > row_floats)
+  if (dim > rows.indexer_dim)
     throw std::invalid_argument("indexer_pool_paged: indexer slot outside the row");
+  if (block_bytes < static_cast<std::uint64_t>(kPhysicalBlockTokens) * rows.row_bytes())
+    throw std::invalid_argument("indexer_pool_paged: block smaller than its token rows");
 
-  indexer_pool_kernel<<<n_blocks, kThreads, dim * sizeof(float),
-                        static_cast<cudaStream_t>(stream)>>>(
-      table, gpu_pool, host_pool, block_floats, static_cast<int>(row_floats),
-      static_cast<int>(indexer_offset), k_norm, static_cast<int>(dim),
-      static_cast<int>(rope_dims), theta, epsilon, pooled);
+  const auto cuda_stream = static_cast<cudaStream_t>(stream);
+  if (rows.dtype == KvDtype::Q8_0) {
+    indexer_pool_kernel<KvCodecQ8_0><<<n_blocks, kThreads, dim * sizeof(float),
+                                       cuda_stream>>>(
+        table, gpu_pool, host_pool, block_bytes, rows, k_norm,
+        static_cast<int>(dim), static_cast<int>(rope_dims), theta, epsilon, pooled);
+  } else {
+    indexer_pool_kernel<KvCodecQ4_0><<<n_blocks, kThreads, dim * sizeof(float),
+                                       cuda_stream>>>(
+        table, gpu_pool, host_pool, block_bytes, rows, k_norm,
+        static_cast<int>(dim), static_cast<int>(rope_dims), theta, epsilon, pooled);
+  }
 }
 
 void indexer_score_paged(const float* q, const float* pooled,
@@ -136,5 +147,4 @@ void indexer_score_paged(const float* q, const float* pooled,
       q, pooled, static_cast<int>(n_blocks), static_cast<int>(q_heads),
       static_cast<int>(dim), scores);
 }
-
 }  // namespace engine

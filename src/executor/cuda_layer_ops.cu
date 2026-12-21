@@ -176,19 +176,28 @@ __global__ void rope_partial_kernel(float* data, int heads, int head_dim,
   base[pair + pairs_per_head] = x0 * sine + x1 * cosine;
 }
 
+// Quantizes one token's k, v and indexer key into its KV row. One thread per
+// 32-element block; the block's first element decides which source section it
+// belongs to (k, then v, then indexer key).
+template <typename Codec>
 __global__ void kv_append_kernel(std::uint8_t* block, int token_in_block,
                                  const float* k, const float* v,
-                                 const float* indexer_k, int kv_dim,
-                                 int indexer_dim) {
-  const int row_floats = 2 * kv_dim + indexer_dim;
-  float* row = reinterpret_cast<float*>(block) +
-               static_cast<std::int64_t>(token_in_block) * row_floats;
-  for (int i = threadIdx.x; i < kv_dim; i += blockDim.x) {
-    row[i] = k[i];
-    row[kv_dim + i] = v[i];
+                                 const float* indexer_k, KvRowLayout rows) {
+  std::uint8_t* row =
+      block + static_cast<std::int64_t>(token_in_block) * rows.row_bytes();
+  for (std::uint32_t index = threadIdx.x; index < rows.blocks(); index += blockDim.x) {
+    const std::uint32_t first = index * kKvBlockElements;
+    const float* source = nullptr;
+    if (first < rows.kv_dim) {
+      source = k + first;
+    } else if (first < rows.indexer_offset()) {
+      source = v + (first - rows.kv_dim);
+    } else {
+      source = indexer_k + (first - rows.indexer_offset());
+    }
+    Codec::store(row + static_cast<std::size_t>(index) * kv_block_bytes(rows.dtype),
+                 source);
   }
-  for (int i = threadIdx.x; i < indexer_dim; i += blockDim.x)
-    row[2 * kv_dim + i] = indexer_k[i];
 }
 
 __global__ void l2norm_heads_kernel(float* data, int heads, int dim, float epsilon) {
@@ -629,6 +638,11 @@ class CudaLayerOps final : public LayerOps {
         state_pool_(state_pool),
         blocks_(blocks),
         layout_(layout) {
+    layout_.rows.validate();
+    if (layout_.rows.kv_dim != plan_.kv_dim() ||
+        layout_.rows.indexer_dim != plan_.indexer_dim)
+      throw std::runtime_error(
+          "cuda backend: KV row layout does not match the model geometry");
     CUDA_CHECK(cudaStreamCreate(&stream_));
     upload_weights(tensors);
     allocate_scratch();
@@ -966,9 +980,15 @@ void CudaLayerOps::append_kv(LayerId layer, Sequence& seq, const float* k,
   }
   if (block == nullptr)
     throw std::runtime_error("cuda backend: KV block is not addressable");
-  kv_append_kernel<<<1, 128, 0, stream_>>>(
-      block, static_cast<int>(position % kPhysicalBlockTokens), k, v, indexer_k,
-      static_cast<int>(plan_.kv_dim()), static_cast<int>(plan_.indexer_dim));
+  if (layout_.rows.dtype == KvDtype::Q8_0) {
+    kv_append_kernel<KvCodecQ8_0><<<1, 128, 0, stream_>>>(
+        block, static_cast<int>(position % kPhysicalBlockTokens), k, v, indexer_k,
+        layout_.rows);
+  } else {
+    kv_append_kernel<KvCodecQ4_0><<<1, 128, 0, stream_>>>(
+        block, static_cast<int>(position % kPhysicalBlockTokens), k, v, indexer_k,
+        layout_.rows);
+  }
 }
 
 void CudaLayerOps::ensure_indexer_capacity(std::uint32_t blocks) {
@@ -996,12 +1016,9 @@ IndexerSelection CudaLayerOps::select_blocks(LayerId layer, std::uint32_t seq_le
   if (n_blocks == 0) return selection;
   ensure_indexer_capacity(n_blocks);
 
-  const std::uint64_t block_floats = layout_.gpu_block_bytes / sizeof(float);
-  const std::uint32_t row_floats = 2 * plan_.kv_dim() + plan_.indexer_dim;
   indexer_pool_paged(
-      table_device, reinterpret_cast<const float*>(layout_.gpu_pool),
-      reinterpret_cast<const float*>(layout_.host_pool), block_floats, row_floats,
-      2 * plan_.kv_dim(), n_blocks,
+      table_device, layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
+      layout_.rows, n_blocks,
       reinterpret_cast<const float*>(
           device_weight(plan_.layer(layer).attention.indexer_k_norm.tensor)),
       plan_.indexer_dim, plan_.rope_dims, plan_.rope_theta, plan_.rms_epsilon,
@@ -1338,13 +1355,11 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
            static_cast<std::size_t>(n_blocks) * plan_.indexer_dim);
       dump("indexer_score-" + il, indexer_scores_, n_blocks);
     }
-    const std::uint32_t row_floats = 2 * plan_.kv_dim() + plan_.indexer_dim;
     paged_sparse_attn(q_, table.data(), block_table_device_,
                       static_cast<std::uint32_t>(table.size()), selection,
-                      reinterpret_cast<const float*>(layout_.gpu_pool),
-                      reinterpret_cast<const float*>(layout_.host_pool),
-                      layout_.gpu_block_bytes, seq_len, plan_.q_heads, plan_.kv_heads,
-                      plan_.head_dim, row_floats, attn_out_, stream_);
+                      layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
+                      seq_len, plan_.q_heads, plan_.kv_heads, plan_.head_dim,
+                      layout_.rows, attn_out_, stream_);
 
     if (t + 1 == ctx.tokens.size()) {
       dump("attn_pregate-" + std::to_string(ctx.layer), attn_out_, plan_.q_dim());

@@ -15,6 +15,7 @@
 #include "gguf/gguf_reader.h"
 #include "kv/block_manager.h"
 #include "kv/file_backend.h"
+#include "kv/kv_row.h"
 #include "kv/paged_kv_accessor.h"
 #include "kv/ram_backend.h"
 #include "ngram/ngram_service.h"
@@ -33,12 +34,12 @@ constexpr std::uint32_t kMaxSequences = 8;
 constexpr std::uint32_t kStateAlignment = 256;
 
 // One physical KV block holds kPhysicalBlockTokens tokens of one QSA layer,
-// each token row being k then v (kv_heads * head_dim floats each) followed by
-// the layer's raw indexer key, in fp32.
-std::uint64_t kv_block_bytes_for(const ModelDesc& desc) {
-  const std::uint64_t row_floats =
-      2ULL * desc.kv_heads * desc.head_dim + desc.indexer.dim;
-  return static_cast<std::uint64_t>(kPhysicalBlockTokens) * row_floats * sizeof(float);
+// each token row being k then v (kv_heads * head_dim each) followed by the
+// layer's raw indexer key, stored in the configured KV dtype.
+std::uint64_t kv_block_bytes_for(const ModelDesc& desc, KvDtype dtype) {
+  const KvRowLayout rows{dtype, desc.kv_heads * desc.head_dim, desc.indexer.dim};
+  rows.validate();
+  return rows.physical_block_bytes();
 }
 
 #if defined(ENGINE_HAS_CUDA) && ENGINE_HAS_CUDA
@@ -270,7 +271,7 @@ void Engine::Impl::initialize() {
     ngram->pretouch_async();
   }
 
-  kv_block_bytes = kv_block_bytes_for(model->desc());
+  kv_block_bytes = kv_block_bytes_for(model->desc(), config.kv_dtype);
   if (kv_block_bytes == 0)
     throw std::runtime_error("engine: model has no KV geometry");
   if (config.host_pool_bytes < kv_block_bytes)
@@ -304,6 +305,9 @@ void Engine::Impl::initialize() {
   PagedKvLayout kv_layout;
   kv_layout.gpu_pool = gpu_pool;
   kv_layout.gpu_block_bytes = kv_block_bytes;
+  kv_layout.rows = KvRowLayout{config.kv_dtype,
+                               model->desc().kv_heads * model->desc().head_dim,
+                               model->desc().indexer.dim};
   if (ram_store) {
     kv_layout.host_pool = ram_store->mapped_block(0);
     kv_layout.host_block_bytes = kv_block_bytes;

@@ -1,5 +1,6 @@
 // Paged sparse attention: same softmax as the contiguous op, but every token's
-// KV row is resolved through the block table (GPU pool or mapped host tier).
+// KV row is resolved through the block table (GPU pool or mapped host tier)
+// and decoded from the configured KV dtype (q8_0 / q4_0) on the fly.
 // sm70: no cp.async/TMA; scalar loads with one block per query head.
 
 #include <cuda_runtime.h>
@@ -54,17 +55,19 @@ struct AddOp {
   __device__ float operator()(float a, float b) const { return a + b; }
 };
 
+// Codec is KvCodecQ8_0 or KvCodecQ4_0 (kernels/kv_quant.h): a uniform template
+// parameter keeps the dtype switch out of the per-element loop.
+template <typename Codec>
 __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* table,
                                          SelectionParams selection,
-                                         const float* gpu_pool, const float* host_pool,
-                                         std::uint64_t block_floats, int seq_len,
-                                         int q_heads, int kv_heads, int head_dim,
-                                         int row_floats, float* out) {
+                                         const std::uint8_t* gpu_pool,
+                                         const std::uint8_t* host_pool,
+                                         std::uint64_t block_bytes, KvRowLayout rows,
+                                         int seq_len, int q_heads, int kv_heads,
+                                         int head_dim, float* out) {
   const int head = blockIdx.x;
   const int group = q_heads / kv_heads;
   const int kv_head = head / group;
-  const int kv_row = kv_heads * head_dim;
-  const int token_floats = row_floats;
 
   __shared__ int token_ids[kMaxAttended];
   __shared__ float scores[kMaxAttended];
@@ -89,19 +92,20 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
     return;
   }
 
-  const auto kv_row_ptr = [&](int token) -> const float* {
+  const auto kv_row_ptr = [&](int token) -> const std::uint8_t* {
     const BlockTableEntry entry = table[token / static_cast<int>(kPhysicalBlockTokens)];
-    const float* base = entry.tier == BlockTier::Gpu ? gpu_pool : host_pool;
-    return base + entry.physical_slot * block_floats +
-           static_cast<std::uint64_t>(token % kPhysicalBlockTokens) * token_floats;
+    const std::uint8_t* base = entry.tier == BlockTier::Gpu ? gpu_pool : host_pool;
+    return base + entry.physical_slot * block_bytes +
+           static_cast<std::uint64_t>(token % kPhysicalBlockTokens) * rows.row_bytes();
   };
 
   const float scale = rsqrtf(static_cast<float>(head_dim));
   for (int i = threadIdx.x; i < count; i += blockDim.x) {
-    const float* row = kv_row_ptr(token_ids[i]);
+    const std::uint8_t* row = kv_row_ptr(token_ids[i]);
     float dot = 0.0f;
     for (int d = 0; d < head_dim; ++d)
-      dot += q[head * head_dim + d] * row[kv_head * head_dim + d];
+      dot += q[head * head_dim + d] *
+             Codec::element(row, static_cast<std::uint32_t>(kv_head * head_dim + d));
     scores[i] = dot * scale;
   }
   __syncthreads();
@@ -115,8 +119,10 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
     float acc = 0.0f;
     for (int i = 0; i < count; ++i) {
-      const float* row = kv_row_ptr(token_ids[i]);
-      acc += scores[i] * row[kv_row + kv_head * head_dim + d];
+      const std::uint8_t* row = kv_row_ptr(token_ids[i]);
+      acc += scores[i] *
+             Codec::element(row,
+                            static_cast<std::uint32_t>(rows.kv_dim + kv_head * head_dim + d));
     }
     out[head * head_dim + d] = acc;
   }
@@ -126,11 +132,11 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
 
 void paged_sparse_attn(const float* q, const BlockTableEntry* table,
                        BlockTableEntry* table_device, std::uint32_t table_len,
-                       const IndexerSelection& selection, const float* gpu_pool,
-                       const float* host_pool, std::uint64_t block_bytes,
+                       const IndexerSelection& selection, const std::uint8_t* gpu_pool,
+                       const std::uint8_t* host_pool, std::uint64_t block_bytes,
                        std::uint32_t seq_len, std::uint32_t q_heads,
                        std::uint32_t kv_heads, std::uint32_t head_dim,
-                       std::uint32_t row_floats, float* out, void* stream) {
+                       const KvRowLayout& rows, float* out, void* stream) {
   if (seq_len == 0 || q_heads == 0 || head_dim == 0) return;
   if (q == nullptr || table == nullptr || gpu_pool == nullptr || out == nullptr)
     throw std::invalid_argument("paged_sparse_attn: null buffer");
@@ -138,12 +144,10 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
     throw std::invalid_argument("paged_sparse_attn: null staging buffer");
   if (kv_heads == 0 || q_heads % kv_heads != 0)
     throw std::invalid_argument("paged_sparse_attn: q_heads must be a multiple of kv_heads");
-  if (block_bytes % sizeof(float) != 0)
-    throw std::invalid_argument("paged_sparse_attn: block bytes not float aligned");
-  if (row_floats < 2 * kv_heads * head_dim)
-    throw std::invalid_argument("paged_sparse_attn: row smaller than its k/v pair");
-  if (block_bytes < static_cast<std::uint64_t>(kPhysicalBlockTokens) * row_floats *
-                         sizeof(float))
+  rows.validate();
+  if (rows.kv_dim != kv_heads * head_dim)
+    throw std::invalid_argument("paged_sparse_attn: row width does not match kv geometry");
+  if (block_bytes < static_cast<std::uint64_t>(kPhysicalBlockTokens) * rows.row_bytes())
     throw std::invalid_argument("paged_sparse_attn: block smaller than its token rows");
   if (static_cast<std::uint64_t>(table_len) * kPhysicalBlockTokens < seq_len)
     throw std::invalid_argument("paged_sparse_attn: block table does not cover the sequence");
@@ -167,10 +171,17 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
   for (std::size_t i = 0; i < ordered.size(); ++i)
     params.block_ids[i] = static_cast<int>(ordered[i]);
 
-  paged_sparse_attn_kernel<<<q_heads, kThreads, 0, cuda_stream>>>(
-      q, table_device, params, gpu_pool, host_pool, block_bytes / sizeof(float),
-      static_cast<int>(seq_len), static_cast<int>(q_heads), static_cast<int>(kv_heads),
-      static_cast<int>(head_dim), static_cast<int>(row_floats), out);
+  if (rows.dtype == KvDtype::Q8_0) {
+    paged_sparse_attn_kernel<KvCodecQ8_0><<<q_heads, kThreads, 0, cuda_stream>>>(
+        q, table_device, params, gpu_pool, host_pool, block_bytes, rows,
+        static_cast<int>(seq_len), static_cast<int>(q_heads), static_cast<int>(kv_heads),
+        static_cast<int>(head_dim), out);
+  } else {
+    paged_sparse_attn_kernel<KvCodecQ4_0><<<q_heads, kThreads, 0, cuda_stream>>>(
+        q, table_device, params, gpu_pool, host_pool, block_bytes, rows,
+        static_cast<int>(seq_len), static_cast<int>(q_heads), static_cast<int>(kv_heads),
+        static_cast<int>(head_dim), out);
+  }
 }
 
 }  // namespace engine

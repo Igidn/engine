@@ -6,6 +6,7 @@
 #include "core/contracts.h"
 #include "core/sequence.h"
 #include "kv/block_manager.h"
+#include "kv/kv_row.h"
 
 namespace engine {
 
@@ -16,6 +17,8 @@ struct PagedKvLayout {
   // Mapped pinned host tier; null when zero-copy reads are unavailable.
   std::uint8_t* host_pool = nullptr;
   std::uint64_t host_block_bytes = 0;
+  // Token row format inside every block (same in both tiers).
+  KvRowLayout rows;
 };
 
 // KvAccessor over a BlockManager's block tables: entries come from the

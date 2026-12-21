@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -52,6 +53,20 @@ void test_half_conversion() {
     CHECK(engine::half_to_float(0x4900) == 10.0f);
     CHECK(engine::half_to_float(0x0000) == 0.0f);
     CHECK(engine::half_to_float(0x8000) == 0.0f);
+
+    CHECK(engine::float_to_half(1.0f) == 0x3c00);
+    CHECK(engine::float_to_half(-2.0f) == 0xc000);
+    CHECK(engine::float_to_half(0.5f) == 0x3800);
+    CHECK(engine::float_to_half(0.1f) == 0x2e66);      // round-to-nearest-even
+    CHECK(engine::float_to_half(65504.0f) == 0x7bff);
+    CHECK(engine::float_to_half(65536.0f) == 0x7c00);  // overflow -> inf
+    CHECK(engine::float_to_half(0.0f) == 0x0000);
+    CHECK(engine::float_to_half(1e-30f) == 0x0000);    // underflow
+    // Round trip through the half grid stays within one half ulp.
+    for (const float value : {0.0f, 1.0f, -3.25f, 0.1f, 1234.5f, 1e-5f}) {
+        const float round_trip = engine::half_to_float(engine::float_to_half(value));
+        CHECK(std::fabs(round_trip - value) <= std::fmax(std::fabs(value) * 1e-3f, 6e-8f));
+    }
 }
 
 void test_block_elements() {

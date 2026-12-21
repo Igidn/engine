@@ -244,6 +244,10 @@ if(BUILD_TESTING)
     target_link_libraries(paged_kv_accessor_test PRIVATE engine_kv)
     add_test(NAME paged_kv_accessor_test COMMAND paged_kv_accessor_test)
 
+    add_executable(kv_row_test tests/kv/test_kv_row.cpp)
+    target_link_libraries(kv_row_test PRIVATE engine_kv engine_gguf)
+    add_test(NAME kv_row_test COMMAND kv_row_test)
+
     add_executable(prefix_cache_test tests/kv/test_prefix_cache.cpp)
     target_link_libraries(prefix_cache_test PRIVATE engine_kv)
     add_test(NAME prefix_cache_test COMMAND prefix_cache_test)

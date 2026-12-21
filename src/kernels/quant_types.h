@@ -56,6 +56,36 @@ ENGINE_HD inline float half_to_float(std::uint16_t half) {
 #endif
 }
 
+// Round-to-nearest-even fp32 -> fp16, the inverse of half_to_float and the
+// same rounding ggml's GGML_FP32_TO_FP16 performs.
+ENGINE_HD inline std::uint16_t float_to_half(float value) {
+#if defined(__CUDA_ARCH__)
+  const std::uint32_t bits = __float_as_uint(value);
+#else
+  const std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
+#endif
+  const std::uint32_t sign = bits & 0x80000000u;
+  const std::uint32_t magnitude = bits & 0x7fffffffu;
+  std::uint32_t half = 0;
+  if (magnitude >= 0x47800000u) {  // overflow to inf, or inf/nan
+    half = magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u;
+  } else if (magnitude < 0x38800000u) {  // half subnormal range
+    const std::uint32_t exponent = magnitude >> 23;
+    if (exponent >= 102) {  // >= 2^-25: rounds into the subnormal mantissa
+      const std::uint32_t mantissa = (magnitude & 0x7fffffu) | 0x800000u;
+      const std::uint32_t shift = 126 - exponent;
+      half = (mantissa + (1u << (shift - 1)) - 1 + ((mantissa >> shift) & 1u)) >> shift;
+    }
+  } else {  // normal: rebias the exponent and round the mantissa to 10 bits
+    const std::uint32_t exponent = (magnitude >> 23) - 112;
+    std::uint32_t mantissa = magnitude & 0x7fffffu;
+    mantissa += 0x0fffu + ((mantissa >> 13) & 1u);
+    const std::uint32_t carry = mantissa >> 23;
+    half = ((exponent + carry) << 10) | ((mantissa & 0x7fffffu) >> 13);
+  }
+  return static_cast<std::uint16_t>((sign >> 16) | half);
+}
+
 // ---------------------------------------------------------------- blocks
 
 // 32 elements in 18 bytes: fp16 scale + 16 bytes of nibbles. Elements

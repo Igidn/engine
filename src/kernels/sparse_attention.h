@@ -15,6 +15,7 @@
 
 #include "core/block_table.h"
 #include "core/contracts.h"
+#include "kv/kv_row.h"
 
 namespace engine {
 
@@ -210,13 +211,14 @@ inline std::vector<float> sparse_attn_contiguous_reference(
 // Device entry points (indexer.cu / sparse_attention_contiguous.cu).
 // Pooled indexer keys [n_blocks][dim] from the raw keys cached in the KV
 // pool: each completed block's members are averaged, RMS normed with k_norm
-// and rotated at the block's first position.
-void indexer_pool_paged(const BlockTableEntry* table, const float* gpu_pool,
-                        const float* host_pool, std::uint64_t block_floats,
-                        std::uint32_t row_floats, std::uint32_t indexer_offset,
-                        std::uint32_t n_blocks, const float* k_norm,
-                        std::uint32_t dim, std::uint32_t rope_dims, float theta,
-                        float epsilon, float* pooled, void* stream);
+// and rotated at the block's first position. Rows are stored in the KV dtype
+// described by `rows` (kv/kv_row.h).
+void indexer_pool_paged(const BlockTableEntry* table, const std::uint8_t* gpu_pool,
+                        const std::uint8_t* host_pool, std::uint64_t block_bytes,
+                        const KvRowLayout& rows, std::uint32_t n_blocks,
+                        const float* k_norm, std::uint32_t dim,
+                        std::uint32_t rope_dims, float theta, float epsilon,
+                        float* pooled, void* stream);
 // Indexer scores [n_blocks] of one query token (already normed and rotated)
 // against pooled keys: sum over heads of the rectified dot product, scaled by
 // 1/sqrt(dim).
