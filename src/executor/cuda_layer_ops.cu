@@ -177,8 +177,7 @@ __global__ void rope_partial_kernel(float* data, int heads, int head_dim,
 }
 
 // Quantizes one token's k, v and indexer key into its KV row. One thread per
-// 32-element block; the block's first element decides which source section it
-// belongs to (k, then v, then indexer key).
+// 32-element block.
 template <typename Codec>
 __global__ void kv_append_kernel(std::uint8_t* block, int token_in_block,
                                  const float* k, const float* v,
@@ -186,17 +185,8 @@ __global__ void kv_append_kernel(std::uint8_t* block, int token_in_block,
   std::uint8_t* row =
       block + static_cast<std::int64_t>(token_in_block) * rows.row_bytes();
   for (std::uint32_t index = threadIdx.x; index < rows.blocks(); index += blockDim.x) {
-    const std::uint32_t first = index * kKvBlockElements;
-    const float* source = nullptr;
-    if (first < rows.kv_dim) {
-      source = k + first;
-    } else if (first < rows.indexer_offset()) {
-      source = v + (first - rows.kv_dim);
-    } else {
-      source = indexer_k + (first - rows.indexer_offset());
-    }
     Codec::store(row + static_cast<std::size_t>(index) * kv_block_bytes(rows.dtype),
-                 source);
+                 kv_block_source(rows, index, k, v, indexer_k));
   }
 }
 

@@ -26,18 +26,10 @@ __global__ void store_row_kernel(engine::KvRowLayout rows, std::uint8_t* row,
                                  const float* k, const float* v,
                                  const float* indexer) {
     for (std::uint32_t block = threadIdx.x; block < rows.blocks(); block += blockDim.x) {
-        const std::uint32_t first = block * engine::kKvBlockElements;
-        const float* source = nullptr;
-        if (first < rows.kv_dim) {
-            source = k + first;
-        } else if (first < rows.indexer_offset()) {
-            source = v + (first - rows.kv_dim);
-        } else {
-            source = indexer + (first - rows.indexer_offset());
-        }
         engine::kv_store_block(
             row + static_cast<std::size_t>(block) * engine::kv_block_bytes(rows.dtype),
-            rows.dtype, source);
+            rows.dtype,
+            engine::kv_block_source(rows, block, k, v, indexer));
     }
 }
 

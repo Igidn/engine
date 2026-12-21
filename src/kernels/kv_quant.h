@@ -20,7 +20,7 @@ struct KvCodecQ8_0 {
 
   static ENGINE_HD float element(const std::uint8_t* row, std::uint32_t index) {
     const auto* block = reinterpret_cast<const BlockQ8_0*>(
-        row + static_cast<std::size_t>(index / kKvBlockElements) * sizeof(BlockQ8_0));
+        row + static_cast<std::size_t>(index / kKvBlockElements) * kv_block_bytes(kDtype));
     return block_element(*block, static_cast<int>(index % kKvBlockElements));
   }
 
@@ -42,7 +42,7 @@ struct KvCodecQ4_0 {
 
   static ENGINE_HD float element(const std::uint8_t* row, std::uint32_t index) {
     const auto* block = reinterpret_cast<const BlockQ4_0*>(
-        row + static_cast<std::size_t>(index / kKvBlockElements) * sizeof(BlockQ4_0));
+        row + static_cast<std::size_t>(index / kKvBlockElements) * kv_block_bytes(kDtype));
     return block_element(*block, static_cast<int>(index % kKvBlockElements));
   }
 
@@ -86,24 +86,23 @@ ENGINE_HD inline void kv_store_block(std::uint8_t* dst, KvDtype dtype, const flo
   KvCodecQ4_0::store(dst, x);
 }
 
-// Quantizes the k, v and indexer sections of one token row: every thread of
-// the writer kernel owns whole 32-element blocks, and a block belongs to k,
-// v or the indexer key depending on where it starts.
+// Source floats of block `block` of a row: k, then v, then the indexer key.
+ENGINE_HD inline const float* kv_block_source(const KvRowLayout& layout,
+                                              std::uint32_t block, const float* k,
+                                              const float* v, const float* indexer_k) {
+  const std::uint32_t first = block * kKvBlockElements;
+  if (first < layout.kv_dim) return k + first;
+  if (first < layout.indexer_offset()) return v + (first - layout.kv_dim);
+  return indexer_k + (first - layout.indexer_offset());
+}
+
+// Quantizes the k, v and indexer sections of one token row.
 ENGINE_HD inline void kv_store_row(std::uint8_t* row, const KvRowLayout& layout,
                                    const float* k, const float* v,
                                    const float* indexer_k) {
   for (std::uint32_t block = 0; block < layout.blocks(); ++block) {
-    const std::uint32_t first = block * kKvBlockElements;
-    const float* source = nullptr;
-    if (first < layout.kv_dim) {
-      source = k + first;
-    } else if (first < layout.indexer_offset()) {
-      source = v + (first - layout.kv_dim);
-    } else {
-      source = indexer_k + (first - layout.indexer_offset());
-    }
     kv_store_block(row + static_cast<std::size_t>(block) * kv_block_bytes(layout.dtype),
-                   layout.dtype, source);
+                   layout.dtype, kv_block_source(layout, block, k, v, indexer_k));
   }
 }
 
