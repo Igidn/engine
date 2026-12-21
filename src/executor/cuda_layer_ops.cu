@@ -119,6 +119,93 @@ __global__ void hc_combine_kernel(float* residual, const float* block_out,
   }
 }
 
+// One RMS norm per (token, hyper-connection stream): blockIdx.x indexes the
+// token-major stream array, so a chunk normalizes with one launch.
+__global__ void grouped_rmsnorm_batch_kernel(float* out, const float* x,
+                                             const float* gamma, int n, int hc,
+                                             float epsilon) {
+  const int stream = blockIdx.x % hc;
+  const float* xs = x + static_cast<std::int64_t>(blockIdx.x) * n;
+  float* os = out + static_cast<std::int64_t>(blockIdx.x) * n;
+  const float* gs = gamma + static_cast<std::int64_t>(stream) * n;
+  __shared__ float reduction[kThreads];
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) sum += xs[i] * xs[i];
+  reduction[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (threadIdx.x < stride) reduction[threadIdx.x] += reduction[threadIdx.x + stride];
+    __syncthreads();
+  }
+  const float scale = rsqrtf(reduction[0] / static_cast<float>(n) + epsilon);
+  for (int i = threadIdx.x; i < n; i += blockDim.x) os[i] = xs[i] * scale * gs[i];
+}
+
+__global__ void hc_finalize_batch_kernel(float* mixed, float* inject, const float* xn,
+                                         const float* gate, const float* lo_inject,
+                                         int hidden, int hc, int hc_lr) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < hidden) {
+    float sum = 0.0f;
+    for (int stream = 0; stream < hc; ++stream) {
+      const std::int64_t at = static_cast<std::int64_t>(t) * hc * hidden + stream * hidden + i;
+      sum += xn[at] * (1.0f / (1.0f + expf(-gate[at])));
+    }
+    mixed[static_cast<std::int64_t>(t) * hidden + i] = sum / static_cast<float>(hc);
+  }
+  if (i < hc)
+    inject[t * hc + i] =
+        lo_inject[static_cast<std::int64_t>(t) * (hc_lr + hc) + hc_lr + i] /
+        static_cast<float>(hc);
+}
+
+__global__ void hc_combine_batch_kernel(float* residual, const float* block_out,
+                                        const float* inject, int hidden, int hc) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  for (int stream = 0; stream < hc; ++stream) {
+    const float weight = 2.0f * (1.0f / (1.0f + expf(-inject[t * hc + stream])));
+    residual[static_cast<std::int64_t>(t) * hc * hidden + stream * hidden + i] +=
+        block_out[static_cast<std::int64_t>(t) * hidden + i] * weight;
+  }
+}
+
+__global__ void silu_scale_batch_kernel(float* out, const float* in, float scale,
+                                        int n) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float x = in[static_cast<std::int64_t>(t) * n + i] * scale;
+  out[static_cast<std::int64_t>(t) * n + i] = x / (1.0f + expf(-x));
+}
+
+__global__ void silu_multiply_batch_kernel(float* gate, const float* up, int n) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const std::int64_t at = static_cast<std::int64_t>(t) * n + i;
+  const float g = gate[at];
+  gate[at] = (g / (1.0f + expf(-g))) * up[at];
+}
+
+__global__ void moe_reduce_batch_kernel(float* out, const float* down,
+                                        const float* scales, const float* shared_out,
+                                        const float* shared_scale, int hidden,
+                                        int top_k) {
+  const int t = blockIdx.y;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= hidden) return;
+  float acc = 0.0f;
+  for (int slot = 0; slot < top_k; ++slot)
+    acc += scales[t * top_k + slot] *
+           down[(static_cast<std::int64_t>(t) * top_k + slot) * hidden + i];
+  const float gate = 1.0f / (1.0f + expf(-shared_scale[t]));
+  out[static_cast<std::int64_t>(t) * hidden + i] =
+      acc + shared_out[static_cast<std::int64_t>(t) * hidden + i] * gate;
+}
+
 __global__ void broadcast_kernel(float* out, const float* value, int n, int copies) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= n * copies) return;
@@ -645,6 +732,7 @@ class CudaLayerOps final : public LayerOps {
     if (pooled_keys_ != nullptr) cudaFree(pooled_keys_);
     if (indexer_scores_ != nullptr) cudaFree(indexer_scores_);
     if (block_table_device_ != nullptr) cudaFree(block_table_device_);
+    if (batch_.base != nullptr) cudaFree(batch_.base);
     for (const auto& [seq, history] : ple_history_device_) cudaFree(history);
     for (std::uint8_t* allocation : weight_allocations_) cudaFree(allocation);
   }
@@ -668,6 +756,8 @@ class CudaLayerOps final : public LayerOps {
               float* inject);
   void hc_combine(float* residual, const float* block_out, const float* inject);
   void matvec(const WeightBinding& weight, const float* x, float* y);
+  void matmul(const WeightBinding& weight, const float* x, float* y,
+              std::uint32_t tokens);
   void embed(TokenId token, float* out);
   void seed_residual(std::span<const TokenId> tokens);
   void append_kv(LayerId layer, Sequence& seq, const float* k, const float* v,
@@ -680,6 +770,18 @@ class CudaLayerOps final : public LayerOps {
   void dump(const std::string& name, const float* device_data, std::size_t count);
   void ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple, float* residual);
   void ple_rows(SeqId seq, TokenId token);
+
+  // Batched prefill path: every per-token buffer above gets a `tokens`-wide
+  // slice in one arena, so a chunk runs its dense projections as matmuls while
+  // the attention/GDN recurrence stays token-serial.
+  void gdn_layer_prefill(LayerContext& ctx);
+  std::vector<IndexerSelection> qsa_layer_prefill(LayerContext& ctx);
+  void moe_prefill(LayerContext& ctx);
+  void ensure_batch(std::uint32_t tokens);
+  void hc_mix_batch(const HyperConnectionPlan& hc, std::uint32_t tokens);
+  void hc_combine_batch(std::uint32_t tokens);
+  void ple_mix_batch(SeqId seq, std::span<const TokenId> tokens,
+                     const CudaPlePlan& ple);
 
   CudaModelPlan plan_;
   GdnStatePool& state_pool_;
@@ -743,6 +845,49 @@ class CudaLayerOps final : public LayerOps {
   std::uint32_t block_table_capacity_ = 0;
   std::uint32_t tokens_in_step_ = 1;
 
+  // Chunked-prefill arena. Each pointer is `tokens` slices of its per-token
+  // width, carved from one allocation by ensure_batch.
+  struct Batch {
+    std::uint32_t capacity = 0;
+    float* base = nullptr;
+    float* mixed = nullptr;
+    float* xn = nullptr;
+    float* lo_inject = nullptr;
+    float* lo = nullptr;
+    float* hc_gate = nullptr;
+    float* inject = nullptr;
+    float* block_out = nullptr;
+    float* qkv = nullptr;
+    float* conv = nullptr;
+    float* gdn_gate = nullptr;
+    float* gdn_beta = nullptr;
+    float* gdn_out = nullptr;
+    float* q_full = nullptr;
+    float* q = nullptr;
+    float* q_gate = nullptr;
+    float* k = nullptr;
+    float* v = nullptr;
+    float* indexer_q = nullptr;
+    float* indexer_k = nullptr;
+    float* attn_out = nullptr;
+    float* router = nullptr;
+    std::uint32_t* expert_ids = nullptr;
+    float* expert_scales = nullptr;
+    float* expert_gate = nullptr;
+    float* expert_down = nullptr;
+    float* moe_out = nullptr;
+    float* shared_gate = nullptr;
+    float* shared_out = nullptr;
+    float* shared_scale = nullptr;
+    float* ple_emb = nullptr;
+    float* ple_key = nullptr;
+    float* ple_query = nullptr;
+    float* ple_value = nullptr;
+    float* ple_gated = nullptr;
+    float* ple_conv = nullptr;
+    std::vector<float> ple_emb_host;
+  } batch_;
+
   std::vector<std::uint32_t> host_ids_;
   std::vector<float> host_scales_;
   std::vector<float> dump_host_;
@@ -802,8 +947,7 @@ void CudaLayerOps::allocate_scratch() {
       static_cast<std::uint64_t>(plan_.indexer_heads) * plan_.indexer_dim,  // indexer q
       static_cast<std::uint64_t>(plan_.indexer_dim),  // indexer k raw
       static_cast<std::uint64_t>(q_dim),             // attn out
-      static_cast<std::uint64_t>(plan_.qkv_dim()),   // qkv
-      static_cast<std::uint64_t>(value_dim),         // z
+      static_cast<std::uint64_t>(plan_.qkv_dim()) + plan_.value_dim(),  // qkv + z
       static_cast<std::uint64_t>(conv_channels),     // conv
       static_cast<std::uint64_t>(value_heads),       // gdn gate
       static_cast<std::uint64_t>(value_heads),       // gdn beta
@@ -851,8 +995,8 @@ void CudaLayerOps::allocate_scratch() {
   indexer_q_ = carve(static_cast<std::uint64_t>(plan_.indexer_heads) * plan_.indexer_dim);
   indexer_k_ = carve(plan_.indexer_dim);
   attn_out_ = carve(q_dim);
-  qkv_ = carve(plan_.qkv_dim());
-  z_ = carve(value_dim);
+  qkv_ = carve(plan_.qkv_dim() + value_dim);
+  z_ = qkv_ + plan_.qkv_dim();  // the gate half of the fused qkv projection
   conv_ = carve(conv_channels);
   gdn_gate_ = carve(value_heads);
   gdn_beta_ = carve(value_heads);
@@ -916,6 +1060,111 @@ void CudaLayerOps::hc_combine(float* residual, const float* block_out,
                                              static_cast<int>(plan_.hc));
 }
 
+void CudaLayerOps::ensure_batch(std::uint32_t tokens) {
+  if (tokens <= batch_.capacity) return;
+  if (batch_.base != nullptr) cudaFree(batch_.base);
+  batch_.base = nullptr;
+  const std::uint64_t hidden = plan_.hidden_dim;
+  const std::uint64_t hc_dim = plan_.hc_dim;
+  const std::uint64_t hc_lr = plan_.hc_low_rank;
+  const std::uint64_t hc = plan_.hc;
+  const std::uint64_t q_dim = plan_.q_dim();
+  const std::uint64_t kv_dim = plan_.kv_dim();
+  const std::uint64_t value_dim = plan_.value_dim();
+  const std::uint64_t qkv_total = plan_.qkv_dim() + value_dim;
+  const std::uint64_t indexer_q = static_cast<std::uint64_t>(plan_.indexer_heads) * plan_.indexer_dim;
+  const std::uint64_t router = plan_.n_experts;
+  const std::uint64_t expert_gate = static_cast<std::uint64_t>(plan_.top_k) * plan_.expert_ff;
+  const std::uint64_t expert_down = static_cast<std::uint64_t>(plan_.top_k) * hidden;
+  const std::uint64_t ple_emb = static_cast<std::uint64_t>(plan_.ple_head_dim) * plan_.ple_heads;
+
+  const std::uint64_t counts[] = {
+      hidden, hidden, hc_dim, std::max(hc_lr + hc, 2 * static_cast<std::uint64_t>(plan_.value_heads)),
+      hc_lr, hc_dim, hc, qkv_total, plan_.conv_channels, plan_.value_heads,
+      plan_.value_heads, value_dim, 2 * q_dim, q_dim, q_dim, kv_dim, kv_dim,
+      indexer_q, plan_.indexer_dim, q_dim, router, plan_.top_k, plan_.top_k,
+      expert_gate, expert_down, hidden, plan_.shared_ff, hidden, 1, ple_emb,
+      hc_dim, hc_dim, hidden, hc_dim, hc_dim,
+  };
+  std::uint64_t per_token = 0;
+  for (const std::uint64_t count : counts) per_token += count;
+
+  CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&batch_.base),
+                        static_cast<std::size_t>(per_token) * tokens * sizeof(float)));
+  std::uint64_t offset = 0;
+  const auto carve = [&](std::uint64_t count) {
+    float* result = batch_.base + offset * tokens;
+    offset += count;
+    return result;
+  };
+  batch_.mixed = carve(hidden);
+  batch_.block_out = carve(hidden);
+  batch_.xn = carve(hc_dim);
+  batch_.lo_inject = carve(counts[3]);
+  batch_.lo = carve(hc_lr);
+  batch_.hc_gate = carve(hc_dim);
+  batch_.inject = carve(hc);
+  batch_.qkv = carve(qkv_total);
+  batch_.conv = carve(plan_.conv_channels);
+  batch_.gdn_gate = carve(plan_.value_heads);
+  batch_.gdn_beta = carve(plan_.value_heads);
+  batch_.gdn_out = carve(value_dim);
+  batch_.q_full = carve(2 * q_dim);
+  batch_.q = carve(q_dim);
+  batch_.q_gate = carve(q_dim);
+  batch_.k = carve(kv_dim);
+  batch_.v = carve(kv_dim);
+  batch_.indexer_q = carve(indexer_q);
+  batch_.indexer_k = carve(plan_.indexer_dim);
+  batch_.attn_out = carve(q_dim);
+  batch_.router = carve(router);
+  batch_.expert_ids = reinterpret_cast<std::uint32_t*>(carve(plan_.top_k));
+  batch_.expert_scales = carve(plan_.top_k);
+  batch_.expert_gate = carve(expert_gate);
+  batch_.expert_down = carve(expert_down);
+  batch_.moe_out = carve(hidden);
+  batch_.shared_gate = carve(plan_.shared_ff);
+  batch_.shared_out = carve(hidden);
+  batch_.shared_scale = carve(1);
+  batch_.ple_emb = carve(ple_emb);
+  batch_.ple_key = carve(hc_dim);
+  batch_.ple_query = carve(hc_dim);
+  batch_.ple_value = carve(hidden);
+  batch_.ple_gated = carve(hc_dim);
+  batch_.ple_conv = carve(hc_dim);
+  if (offset != per_token)
+    throw std::runtime_error("cuda backend: batch size table does not match the carve list");
+  batch_.capacity = tokens;
+  batch_.ple_emb_host.resize(static_cast<std::size_t>(tokens) * ple_emb);
+}
+
+void CudaLayerOps::hc_mix_batch(const HyperConnectionPlan& hc, std::uint32_t tokens) {
+  const std::uint32_t hidden = plan_.hidden_dim;
+  const std::uint32_t hc_dim = plan_.hc_dim;
+  const std::uint32_t hc_lr = plan_.hc_low_rank;
+  const std::uint32_t streams = plan_.hc;
+
+  grouped_rmsnorm_batch_kernel<<<tokens * streams, kThreads, 0, stream_>>>(
+      batch_.xn, residual_, reinterpret_cast<const float*>(device_weight(hc.norm.tensor)),
+      static_cast<int>(hidden), static_cast<int>(streams), plan_.rms_epsilon);
+  matmul(hc.down_inject, batch_.xn, batch_.lo_inject, tokens);
+  silu_scale_batch_kernel<<<dim3((hc_lr + kThreads - 1) / kThreads, tokens), kThreads, 0,
+                            stream_>>>(
+      batch_.lo, batch_.lo_inject, 1.0f / static_cast<float>(streams), static_cast<int>(hc_lr));
+  matmul(hc.up, batch_.lo, batch_.hc_gate, tokens);
+  hc_finalize_batch_kernel<<<dim3((hidden + kThreads - 1) / kThreads, tokens), kThreads, 0,
+                             stream_>>>(
+      batch_.mixed, batch_.inject, batch_.xn, batch_.hc_gate, batch_.lo_inject,
+      static_cast<int>(hidden), static_cast<int>(streams), static_cast<int>(hc_lr));
+}
+
+void CudaLayerOps::hc_combine_batch(std::uint32_t tokens) {
+  const std::uint32_t hidden = plan_.hidden_dim;
+  hc_combine_batch_kernel<<<dim3((hidden + kThreads - 1) / kThreads, tokens), kThreads, 0,
+                            stream_>>>(residual_, batch_.block_out, batch_.inject,
+                                       static_cast<int>(hidden), static_cast<int>(plan_.hc));
+}
+
 void CudaLayerOps::dump(const std::string& name, const float* device_data,
                         std::size_t count) {
   DebugDump& debug = DebugDump::instance();
@@ -930,6 +1179,12 @@ void CudaLayerOps::dump(const std::string& name, const float* device_data,
 void CudaLayerOps::matvec(const WeightBinding& weight, const float* x, float* y) {
   launch_matvec(weight.tensor->quant_type, device_weight(weight.tensor), x, y,
                 weight.rows, weight.cols, stream_);
+}
+
+void CudaLayerOps::matmul(const WeightBinding& weight, const float* x, float* y,
+                          std::uint32_t tokens) {
+  launch_matmul(weight.tensor->quant_type, device_weight(weight.tensor), x, y,
+                weight.rows, weight.cols, tokens, stream_);
 }
 
 void CudaLayerOps::embed(TokenId token, float* out) {
@@ -1039,7 +1294,7 @@ IndexerSelection CudaLayerOps::select_blocks(LayerId layer, std::uint32_t seq_le
   return selection;
 }
 
-void CudaLayerOps::ple_rows(SeqId seq, TokenId token) {
+void CudaLayerOps::ple_rows(SeqId seq, TokenId token, float* host_out) {
   std::vector<TokenId>& recent = ple_recent_[seq];
   const std::uint32_t ngram = plan_.ple_ngram;
   std::vector<std::int64_t> context(ngram, static_cast<std::int64_t>(plan_.ple_eos_token));
@@ -1074,17 +1329,17 @@ void CudaLayerOps::ple_rows(SeqId seq, TokenId token) {
     const std::uint8_t* row = plan_.ple_table.tensor->data +
                              static_cast<std::uint64_t>(rows[head]) * row_bytes;
     dequantize_row(plan_.ple_table.tensor->quant_type, row,
-                   ple_emb_host_.data() + static_cast<std::size_t>(head) * plan_.ple_head_dim,
+                   host_out + static_cast<std::size_t>(head) * plan_.ple_head_dim,
                    plan_.ple_head_dim);
   }
-  CUDA_CHECK(cudaMemcpyAsync(ple_emb_, ple_emb_host_.data(),
-                             ple_emb_host_.size() * sizeof(float),
-                             cudaMemcpyHostToDevice, stream_));
 }
 
 void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
                            float* residual) {
-  ple_rows(seq, token);
+  ple_rows(seq, token, ple_emb_host_.data());
+  CUDA_CHECK(cudaMemcpyAsync(ple_emb_, ple_emb_host_.data(),
+                             ple_emb_host_.size() * sizeof(float),
+                             cudaMemcpyHostToDevice, stream_));
   matvec(ple.key, ple_emb_, ple_key_);
   matvec(ple.value, ple_emb_, ple_value_);
   grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
@@ -1134,7 +1389,177 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
                stream_>>>(residual, ple_conv_, static_cast<int>(plan_.hc_dim));
 }
 
+void CudaLayerOps::ple_mix_batch(SeqId seq, std::span<const TokenId> tokens,
+                                 const CudaPlePlan& ple) {
+  const std::uint32_t count = static_cast<std::uint32_t>(tokens.size());
+  const std::uint64_t ple_emb = static_cast<std::uint64_t>(plan_.ple_head_dim) * plan_.ple_heads;
+  const std::uint32_t hc = plan_.hc;
+  const std::uint32_t hidden = plan_.hidden_dim;
+  const std::uint32_t hc_dim = plan_.hc_dim;
+
+  for (std::uint32_t t = 0; t < count; ++t)
+    ple_rows(seq, tokens[t], batch_.ple_emb_host.data() + static_cast<std::size_t>(t) * ple_emb);
+  CUDA_CHECK(cudaMemcpyAsync(batch_.ple_emb, batch_.ple_emb_host.data(),
+                             count * ple_emb * sizeof(float),
+                             cudaMemcpyHostToDevice, stream_));
+
+  matmul(ple.key, batch_.ple_emb, batch_.ple_key, count);
+  matmul(ple.value, batch_.ple_emb, batch_.ple_value, count);
+  grouped_rmsnorm_batch_kernel<<<count * hc, kThreads, 0, stream_>>>(
+      batch_.ple_key, batch_.ple_key,
+      reinterpret_cast<const float*>(device_weight(ple.norm_key.tensor)),
+      static_cast<int>(hidden), static_cast<int>(hc), plan_.rms_epsilon);
+  grouped_rmsnorm_batch_kernel<<<count * hc, kThreads, 0, stream_>>>(
+      batch_.ple_query, residual_,
+      reinterpret_cast<const float*>(device_weight(ple.norm_query.tensor)),
+      static_cast<int>(hidden), static_cast<int>(hc), plan_.rms_epsilon);
+  for (std::uint32_t t = 0; t < count; ++t)
+    ple_gate_kernel<<<1, kThreads, 0, stream_>>>(
+        batch_.ple_gated + static_cast<std::int64_t>(t) * hc_dim,
+        batch_.ple_key + static_cast<std::int64_t>(t) * hc_dim,
+        batch_.ple_query + static_cast<std::int64_t>(t) * hc_dim,
+        batch_.ple_value + static_cast<std::int64_t>(t) * hidden,
+        static_cast<int>(hidden), static_cast<int>(hc));
+  grouped_rmsnorm_batch_kernel<<<count * hc, kThreads, 0, stream_>>>(
+      batch_.ple_conv, batch_.ple_gated,
+      reinterpret_cast<const float*>(device_weight(ple.norm_conv.tensor)),
+      static_cast<int>(hidden), static_cast<int>(hc), plan_.rms_epsilon);
+
+  const std::size_t history_len =
+      static_cast<std::size_t>(plan_.ple_conv_kernel - 1) * plan_.ple_ngram;
+  float*& history = ple_history_device_[seq];
+  if (history == nullptr) {
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&history),
+                          history_len * hc_dim * sizeof(float)));
+    CUDA_CHECK(cudaMemsetAsync(history, 0, history_len * hc_dim * sizeof(float), stream_));
+  }
+  for (std::uint32_t t = 0; t < count; ++t) {
+    float* slice = batch_.ple_conv + static_cast<std::int64_t>(t) * hc_dim;
+    ple_conv_kernel<<<(static_cast<int>(hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
+                      stream_>>>(
+        slice, slice, history,
+        reinterpret_cast<const BlockBF16*>(device_weight(ple.conv.tensor)),
+        static_cast<int>(hc_dim), static_cast<int>(plan_.ple_conv_kernel),
+        static_cast<int>(plan_.ple_ngram));
+    silu_scale_kernel<<<(static_cast<int>(hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
+                        stream_>>>(slice, slice, 1.0f, static_cast<int>(hc_dim));
+    float* residual = residual_ + static_cast<std::int64_t>(t) * hc_dim;
+    add_kernel<<<(static_cast<int>(hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
+                 stream_>>>(residual, batch_.ple_gated + static_cast<std::int64_t>(t) * hc_dim,
+                            static_cast<int>(hc_dim));
+    add_kernel<<<(static_cast<int>(hc_dim) + kThreads - 1) / kThreads, kThreads, 0,
+                 stream_>>>(residual, slice, static_cast<int>(hc_dim));
+  }
+}
+
+void CudaLayerOps::gdn_layer_prefill(LayerContext& ctx) {
+  const CudaLayerPlan& layer = plan_.layer(ctx.layer);
+  const std::uint32_t count = static_cast<std::uint32_t>(ctx.tokens.size());
+  tokens_in_step_ = count;
+  debug_once_ = true;
+  if (ctx.layer == 0) seed_residual(ctx.tokens);
+
+  GdnStateHandle handle = ctx.seq.gdn_handle;
+  if (!handle.valid()) {
+    handle = state_pool_.alloc(ctx.seq.id);
+    if (!handle.valid()) throw std::runtime_error("cuda backend: GDN state pool exhausted");
+    ctx.seq.gdn_handle = handle;
+  }
+  std::uint8_t* state = state_pool_.state_ptr(handle);
+  const std::uint64_t offset = state_pool_.layout().offset_of(ctx.layer).value_or(0);
+  const GdnLayerLayout* layer_layout = state_pool_.layout().find_layer(ctx.layer);
+  if (layer_layout == nullptr) throw std::runtime_error("cuda backend: missing GDN layout");
+  if (layer_layout->head_dim_k > kMaxGdnHeadDim ||
+      layer_layout->head_dim_v > kMaxGdnHeadDim)
+    throw std::runtime_error("cuda backend: GDN head dim exceeds the kernel limit");
+
+  float* recurrent = reinterpret_cast<float*>(state + offset);
+  float* conv_state = recurrent + layer_layout->recurrent_state_bytes / sizeof(float);
+  const auto heads = static_cast<int>(plan_.value_heads);
+  const auto key_heads = static_cast<int>(plan_.key_heads);
+  const auto dk = static_cast<int>(plan_.head_v_dim);
+  const auto dv = static_cast<int>(plan_.head_v_dim);
+  const auto value_dim = static_cast<int>(plan_.value_dim());
+  const auto qkv_dim = static_cast<int>(plan_.qkv_dim());
+  const auto conv_channels = static_cast<int>(plan_.conv_channels);
+
+  ensure_batch(count);
+  if (ctx.layer == plan_.ple_layer) ple_mix_batch(ctx.seq.id, ctx.tokens, layer.ple);
+  hc_mix_batch(layer.attn_hc, count);
+  matmul(layer.gdn.wqkv_z, batch_.mixed, batch_.qkv, count);
+  matmul(layer.gdn.beta_alpha, batch_.mixed, batch_.lo_inject, count);
+
+  for (std::uint32_t t = 0; t < count; ++t) {
+    const bool last = t + 1 == count;
+    float* qkv = batch_.qkv + static_cast<std::int64_t>(t) * (qkv_dim + value_dim);
+    float* z = qkv + qkv_dim;
+    float* conv = batch_.conv + static_cast<std::int64_t>(t) * conv_channels;
+    float* gate = batch_.gdn_gate + static_cast<std::int64_t>(t) * heads;
+    float* beta = batch_.gdn_beta + static_cast<std::int64_t>(t) * heads;
+    float* gdn_out = batch_.gdn_out + static_cast<std::int64_t>(t) * value_dim;
+    float* beta_alpha =
+        batch_.lo_inject + static_cast<std::int64_t>(t) * std::max<std::uint64_t>(
+                               plan_.hc_low_rank + plan_.hc, 2 * plan_.value_heads);
+
+    gdn_gates_kernel<<<(heads + 31) / 32, 32, 0, stream_>>>(
+        reinterpret_cast<const float*>(device_weight(layer.gdn.a.tensor)),
+        reinterpret_cast<const float*>(device_weight(layer.gdn.dt_bias.tensor)),
+        beta_alpha, gate, beta, heads);
+    gdn_conv_kernel<<<(conv_channels + kThreads - 1) / kThreads, kThreads, 0, stream_>>>(
+        conv, qkv, conv_state,
+        reinterpret_cast<const float*>(device_weight(layer.gdn.conv.tensor)),
+        conv_channels, static_cast<int>(plan_.conv_kernel));
+    silu_scale_kernel<<<(conv_channels + kThreads - 1) / kThreads, kThreads, 0,
+                        stream_>>>(conv, conv, 1.0f, conv_channels);
+
+    const int q_width = key_heads * dk;
+    const int k_width = key_heads * dk;
+    float* q_conv = conv;
+    float* k_conv = conv + q_width;
+    float* v_conv = conv + q_width + k_width;
+    l2norm_heads_kernel<<<key_heads, 128, 0, stream_>>>(q_conv, key_heads, dk,
+                                                       plan_.rms_epsilon);
+    l2norm_heads_kernel<<<key_heads, 128, 0, stream_>>>(k_conv, key_heads, dk,
+                                                       plan_.rms_epsilon);
+
+    if (last) {
+      const std::string il = std::to_string(ctx.layer);
+      dump("linear_attn_qkv_mixed-" + il, qkv, plan_.qkv_dim());
+      dump("z-" + il, z, plan_.value_dim());
+      dump("state_pre-" + il, recurrent, layer_layout->recurrent_state_bytes / sizeof(float));
+      dump("beta_alpha-" + il, beta_alpha, 2 * plan_.value_heads);
+      dump("beta_sigmoid-" + il, beta, plan_.value_heads);
+      dump("gate-" + il, gate, plan_.value_heads);
+      dump("conv_output_silu-" + il, conv, plan_.conv_channels);
+      dump("q_conv_predelta-" + il, q_conv, plan_.key_dim());
+      dump("k_conv_predelta-" + il, k_conv, plan_.key_dim());
+      dump("v_conv_predelta-" + il, v_conv, plan_.value_dim());
+    }
+    gdn_delta_kernel<<<heads, 128, 0, stream_>>>(q_conv, k_conv, v_conv, gate, beta,
+                                                recurrent, gdn_out, key_heads, heads,
+                                                dk, dv);
+    if (last) dump("state_predelta-" + std::to_string(ctx.layer), gdn_out, plan_.value_dim());
+    gdn_norm_gate_kernel<<<heads, 128, 0, stream_>>>(
+        gdn_out, z, reinterpret_cast<const float*>(device_weight(layer.gdn.norm.tensor)), dv,
+        plan_.rms_epsilon);
+    if (last) dump("final_output-" + std::to_string(ctx.layer), gdn_out, plan_.value_dim());
+  }
+
+  matmul(layer.gdn.out, batch_.gdn_out, batch_.block_out, count);
+  if (debug_once_) {
+    const std::string il = std::to_string(ctx.layer);
+    dump("linear_attn_out-" + il,
+         batch_.block_out + static_cast<std::int64_t>(count - 1) * plan_.hidden_dim,
+         plan_.hidden_dim);
+  }
+  hc_combine_batch(count);
+}
+
 void CudaLayerOps::gdn_layer(LayerContext& ctx) {
+  if (!ctx.decode && ctx.tokens.size() > 1) {
+    gdn_layer_prefill(ctx);
+    return;
+  }
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   tokens_in_step_ = static_cast<std::uint32_t>(ctx.tokens.size());
   if (ctx.layer == 0) {
@@ -1163,7 +1588,6 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
   const auto dk = static_cast<int>(plan_.head_v_dim);
   const auto dv = static_cast<int>(plan_.head_v_dim);
   const auto value_dim = static_cast<int>(plan_.value_dim());
-  const auto qkv_dim = static_cast<int>(plan_.qkv_dim());
 
   for (std::size_t t = 0; t < ctx.tokens.size(); ++t) {
     float* residual = residual_ + t * plan_.hc_dim;
@@ -1179,8 +1603,6 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
     }
 
     matvec(layer.gdn.wqkv_z, mixed_, qkv_);
-    CUDA_CHECK(cudaMemcpyAsync(z_, qkv_ + qkv_dim, value_dim * sizeof(float),
-                               cudaMemcpyDeviceToDevice, stream_));
 
     // beta/alpha come from the fused projection of the same input.
     matvec(layer.gdn.beta_alpha, mixed_, lo_inject_);
@@ -1239,7 +1661,127 @@ void CudaLayerOps::gdn_layer(LayerContext& ctx) {
   }
 }
 
+std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx) {
+  const CudaLayerPlan& layer = plan_.layer(ctx.layer);
+  const std::uint32_t count = static_cast<std::uint32_t>(ctx.tokens.size());
+  tokens_in_step_ = count;
+  debug_once_ = true;
+  if (ctx.layer == 0) seed_residual(ctx.tokens);
+
+  ensure_batch(count);
+  hc_mix_batch(layer.attn_hc, count);
+  matmul(layer.attention.wq, batch_.mixed, batch_.q_full, count);
+  matmul(layer.attention.wk, batch_.mixed, batch_.k, count);
+  matmul(layer.attention.wv, batch_.mixed, batch_.v, count);
+  matmul(layer.attention.indexer_q_proj, batch_.mixed, batch_.indexer_q, count);
+  matmul(layer.attention.indexer_k_proj, batch_.mixed, batch_.indexer_k, count);
+
+  const auto q_heads = static_cast<int>(plan_.q_heads);
+  const auto kv_heads = static_cast<int>(plan_.kv_heads);
+  const auto head_dim = static_cast<int>(plan_.head_dim);
+  const auto q_dim = static_cast<int>(plan_.q_dim());
+  const auto kv_dim = static_cast<int>(plan_.kv_dim());
+  const auto indexer_q_stride =
+      static_cast<std::int64_t>(plan_.indexer_heads) * plan_.indexer_dim;
+
+  std::vector<IndexerSelection> selections;
+  selections.reserve(count);
+  for (std::uint32_t t = 0; t < count; ++t) {
+    const bool last = t + 1 == count;
+    const std::uint32_t position = ctx.seq.num_tokens + t;
+    float* q_full = batch_.q_full + static_cast<std::int64_t>(t) * 2 * q_dim;
+    float* q = batch_.q + static_cast<std::int64_t>(t) * q_dim;
+    float* q_gate = batch_.q_gate + static_cast<std::int64_t>(t) * q_dim;
+    float* k = batch_.k + static_cast<std::int64_t>(t) * kv_dim;
+    float* v = batch_.v + static_cast<std::int64_t>(t) * kv_dim;
+    float* indexer_q = batch_.indexer_q + static_cast<std::int64_t>(t) * indexer_q_stride;
+    float* indexer_k = batch_.indexer_k + static_cast<std::int64_t>(t) * plan_.indexer_dim;
+    float* attn_out = batch_.attn_out + static_cast<std::int64_t>(t) * q_dim;
+
+    split_q_gate_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
+                          stream_>>>(q_full, q, q_gate, q_heads, head_dim);
+    head_rmsnorm_kernel<<<q_heads, 128, 0, stream_>>>(
+        q, reinterpret_cast<const float*>(device_weight(layer.attention.q_norm.tensor)),
+        q_heads, head_dim, plan_.rms_epsilon);
+    head_rmsnorm_kernel<<<kv_heads, 128, 0, stream_>>>(
+        k, reinterpret_cast<const float*>(device_weight(layer.attention.k_norm.tensor)),
+        kv_heads, head_dim, plan_.rms_epsilon);
+
+    const int rope_blocks = static_cast<int>((std::max(q_heads, kv_heads) *
+                                              (plan_.rope_dims / 2) + 127) / 128);
+    rope_partial_kernel<<<rope_blocks, 128, 0, stream_>>>(
+        q, q_heads, head_dim, static_cast<int>(plan_.rope_dims), static_cast<int>(position),
+        plan_.rope_theta);
+    rope_partial_kernel<<<rope_blocks, 128, 0, stream_>>>(
+        k, kv_heads, head_dim, static_cast<int>(plan_.rope_dims), static_cast<int>(position),
+        plan_.rope_theta);
+
+    head_rmsnorm_kernel<<<static_cast<int>(plan_.indexer_heads), 128, 0, stream_>>>(
+        indexer_q,
+        reinterpret_cast<const float*>(device_weight(layer.attention.indexer_q_norm.tensor)),
+        static_cast<int>(plan_.indexer_heads), static_cast<int>(plan_.indexer_dim),
+        plan_.rms_epsilon);
+    const int indexer_rope_blocks = static_cast<int>(
+        (plan_.indexer_heads * (plan_.rope_dims / 2) + 127) / 128);
+    rope_partial_kernel<<<indexer_rope_blocks, 128, 0, stream_>>>(
+        indexer_q, static_cast<int>(plan_.indexer_heads),
+        static_cast<int>(plan_.indexer_dim), static_cast<int>(plan_.rope_dims),
+        static_cast<int>(position), plan_.rope_theta);
+
+    append_kv(ctx.layer, ctx.seq, k, v, indexer_k, position);
+
+    const std::uint32_t seq_len = position + 1;
+    const std::span<BlockTableEntry> table = blocks_.block_table(ctx.seq.id, ctx.layer);
+    if (table.size() > block_table_capacity_) {
+      if (block_table_device_ != nullptr) cudaFree(block_table_device_);
+      block_table_capacity_ = static_cast<std::uint32_t>(table.size());
+      CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&block_table_device_),
+                            block_table_capacity_ * sizeof(BlockTableEntry)));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(block_table_device_, table.data(),
+                              table.size() * sizeof(BlockTableEntry),
+                              cudaMemcpyHostToDevice, stream_));
+    const IndexerSelection selection =
+        select_blocks(ctx.layer, seq_len, block_table_device_, indexer_q);
+    paged_sparse_attn(q, table.data(), block_table_device_, static_cast<std::uint32_t>(table.size()),
+                      selection, layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
+                      seq_len, plan_.q_heads, plan_.kv_heads, plan_.head_dim,
+                      layout_.rows, attn_out, stream_);
+    gate_attention_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
+                            stream_>>>(attn_out, q_gate, q_heads * head_dim);
+    if (last) {
+      const std::string il = std::to_string(ctx.layer);
+      const std::uint32_t n_blocks = seq_len / kIndexerBlockTokens;
+      dump("Qcur_full-" + il, q_full, 2 * plan_.q_dim());
+      dump("Vcur-" + il, v, plan_.kv_dim());
+      dump("Qcur_normed-" + il, q, plan_.q_dim());
+      dump("Kcur_normed-" + il, k, plan_.kv_dim());
+      dump("Qcur-" + il, q, plan_.q_dim());
+      dump("Kcur-" + il, k, plan_.kv_dim());
+      dump("indexer_q-" + il, indexer_q, indexer_q_stride);
+      dump("attn_pregate-" + il, attn_out, plan_.q_dim());
+      dump("gate_sigmoid-" + il, q_gate, plan_.q_dim());
+      dump("attn_gated-" + il, attn_out, plan_.q_dim());
+      if (n_blocks > 0) {
+        dump("indexer_k-" + il, pooled_keys_,
+             static_cast<std::size_t>(n_blocks) * plan_.indexer_dim);
+        dump("indexer_score-" + il, indexer_scores_, n_blocks);
+      }
+    }
+    selections.push_back(selection);
+  }
+
+  matmul(layer.attention.wo, batch_.attn_out, batch_.block_out, count);
+  if (debug_once_)
+    dump("attn_output-" + std::to_string(ctx.layer),
+         batch_.block_out + static_cast<std::int64_t>(count - 1) * plan_.hidden_dim,
+         plan_.hidden_dim);
+  hc_combine_batch(count);
+  return selections;
+}
+
 std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
+  if (!ctx.decode && ctx.tokens.size() > 1) return qsa_layer_prefill(ctx);
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   tokens_in_step_ = static_cast<std::uint32_t>(ctx.tokens.size());
   if (ctx.layer == 0) {
@@ -1398,7 +1940,71 @@ void CudaLayerOps::run_moe(const CudaMoePlan& moe, const float* x) {
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.top_k));
 }
 
+void CudaLayerOps::moe_prefill(LayerContext& ctx) {
+  const CudaLayerPlan& layer = plan_.layer(ctx.layer);
+  const std::uint32_t count = static_cast<std::uint32_t>(ctx.tokens.size());
+  const std::uint32_t hidden = plan_.hidden_dim;
+  const std::uint32_t top_k = plan_.top_k;
+  ensure_batch(count);
+  hc_mix_batch(layer.ffn_hc, count);
+
+  matmul(layer.moe.router, batch_.mixed, batch_.router, count);
+  for (std::uint32_t t = 0; t < count; ++t) {
+    moe_router_kernel<<<1, 1, plan_.n_experts * sizeof(float), stream_>>>(
+        batch_.router + static_cast<std::int64_t>(t) * plan_.n_experts,
+        static_cast<int>(plan_.n_experts), static_cast<int>(top_k),
+        batch_.expert_ids + static_cast<std::int64_t>(t) * top_k,
+        batch_.expert_scales + static_cast<std::int64_t>(t) * top_k);
+  }
+
+  const std::uint64_t expert_gate = static_cast<std::uint64_t>(top_k) * plan_.expert_ff;
+  const std::uint64_t expert_down = static_cast<std::uint64_t>(top_k) * hidden;
+  for (std::uint32_t t = 0; t < count; ++t) {
+    const std::int64_t at = t;
+    launch_moe_stack(
+        layer.moe.gate_exps.tensor->quant_type, layer.moe.up_exps.tensor->quant_type,
+        layer.moe.down_exps.tensor->quant_type, device_weight(layer.moe.gate_exps.tensor),
+        device_weight(layer.moe.up_exps.tensor), device_weight(layer.moe.down_exps.tensor),
+        batch_.mixed + at * hidden, batch_.expert_ids + at * top_k,
+        batch_.expert_gate + at * expert_gate, batch_.expert_down + at * expert_down,
+        static_cast<int>(plan_.expert_ff), static_cast<int>(hidden),
+        static_cast<int>(top_k), stream_);
+  }
+
+  // Shared expert: one dense slot for every token, so it runs as matmuls.
+  matmul(layer.moe.gate_shared, batch_.mixed, batch_.shared_gate, count);
+  matmul(layer.moe.up_shared, batch_.mixed, batch_.shared_out, count);
+  silu_multiply_batch_kernel<<<dim3((plan_.shared_ff + kThreads - 1) / kThreads, count),
+                               kThreads, 0, stream_>>>(
+      batch_.shared_gate, batch_.shared_out, static_cast<int>(plan_.shared_ff));
+  matmul(layer.moe.down_shared, batch_.shared_gate, batch_.shared_out, count);
+  matmul(layer.moe.router_shared, batch_.mixed, batch_.shared_scale, count);
+
+  moe_reduce_batch_kernel<<<dim3((hidden + kThreads - 1) / kThreads, count), kThreads, 0,
+                            stream_>>>(batch_.moe_out, batch_.expert_down,
+                                       batch_.expert_scales, batch_.shared_out,
+                                       batch_.shared_scale, static_cast<int>(hidden),
+                                       static_cast<int>(top_k));
+  hc_combine_batch(count);
+
+  if (debug_once_) {
+    const std::string il = std::to_string(ctx.layer);
+    const std::int64_t last = count - 1;
+    dump("ffn_moe_logits-" + il, batch_.router + last * plan_.n_experts, plan_.n_experts);
+    dump("ffn_moe_weights-" + il, batch_.expert_scales + last * top_k, top_k);
+    dump("ffn_moe_plus_shexp-" + il, batch_.moe_out + last * hidden, hidden);
+    dump("ffn_shexp-" + il, batch_.shared_out + last * hidden, hidden);
+    dump("shared_expert_gate-" + il, batch_.shared_scale + last, 1);
+    dump("ffn_out-" + il, batch_.moe_out + last * hidden, hidden);
+    dump("l_last-" + il, residual_ + last * plan_.hc_dim, plan_.hc_dim);
+  }
+}
+
 void CudaLayerOps::moe(LayerContext& ctx) {
+  if (!ctx.decode && ctx.tokens.size() > 1) {
+    moe_prefill(ctx);
+    return;
+  }
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   for (std::size_t t = 0; t < ctx.tokens.size(); ++t) {
     float* residual = residual_ + t * plan_.hc_dim;
