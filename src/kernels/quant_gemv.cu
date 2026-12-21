@@ -22,7 +22,7 @@ template <typename Block, int kThreadsPerRow>
 __global__ void matvec_kernel(const Block* weights, const float* x, float* y,
                              int rows, int cols) {
   constexpr int kRowsPerBlock = kThreads / kThreadsPerRow;
-  using Chunk = ChunkDot<Block>;
+  constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
   const int row_index = blockIdx.x * kRowsPerBlock + threadIdx.x / kThreadsPerRow;
   const bool active = row_index < rows;
   // Out-of-range groups of the tail block keep participating in the block-wide
@@ -30,33 +30,30 @@ __global__ void matvec_kernel(const Block* weights, const float* x, float* y,
   const int row = active ? row_index : rows - 1;
   const int lane = threadIdx.x % kThreadsPerRow;
 
-  const int chunks = cols / Chunk::kChunk;
-  const Block* row_weights =
-      weights + static_cast<std::size_t>(row) * (cols / BlockTraits<Block>::kElements);
+  const int blocks_per_row = cols / kElements;
+  const Block* row_weights = weights + static_cast<std::size_t>(row) * blocks_per_row;
 
   float sum0 = 0.0f;
   float sum1 = 0.0f;
   float sum2 = 0.0f;
   float sum3 = 0.0f;
-  int chunk = lane;
+  int element = lane;
   // Four independent accumulators: the dequant chain is long and the FMA
   // dependency would otherwise serialize each thread's iterations.
-  for (; chunk + 3 * kThreadsPerRow < chunks; chunk += 4 * kThreadsPerRow) {
-    sum0 += Chunk::dot(row_weights[chunk / Chunk::kChunksPerBlock],
-                       chunk % Chunk::kChunksPerBlock, x + chunk * Chunk::kChunk);
-    sum1 += Chunk::dot(row_weights[(chunk + kThreadsPerRow) / Chunk::kChunksPerBlock],
-                       (chunk + kThreadsPerRow) % Chunk::kChunksPerBlock,
-                       x + (chunk + kThreadsPerRow) * Chunk::kChunk);
-    sum2 += Chunk::dot(row_weights[(chunk + 2 * kThreadsPerRow) / Chunk::kChunksPerBlock],
-                       (chunk + 2 * kThreadsPerRow) % Chunk::kChunksPerBlock,
-                       x + (chunk + 2 * kThreadsPerRow) * Chunk::kChunk);
-    sum3 += Chunk::dot(row_weights[(chunk + 3 * kThreadsPerRow) / Chunk::kChunksPerBlock],
-                       (chunk + 3 * kThreadsPerRow) % Chunk::kChunksPerBlock,
-                       x + (chunk + 3 * kThreadsPerRow) * Chunk::kChunk);
+  for (; element + 3 * kThreadsPerRow < cols; element += 4 * kThreadsPerRow) {
+    sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
+    sum1 += x[element + kThreadsPerRow] *
+            block_element(row_weights[(element + kThreadsPerRow) / kElements],
+                          (element + kThreadsPerRow) % kElements);
+    sum2 += x[element + 2 * kThreadsPerRow] *
+            block_element(row_weights[(element + 2 * kThreadsPerRow) / kElements],
+                          (element + 2 * kThreadsPerRow) % kElements);
+    sum3 += x[element + 3 * kThreadsPerRow] *
+            block_element(row_weights[(element + 3 * kThreadsPerRow) / kElements],
+                          (element + 3 * kThreadsPerRow) % kElements);
   }
-  for (; chunk < chunks; chunk += kThreadsPerRow)
-    sum0 += Chunk::dot(row_weights[chunk / Chunk::kChunksPerBlock],
-                       chunk % Chunk::kChunksPerBlock, x + chunk * Chunk::kChunk);
+  for (; element < cols; element += kThreadsPerRow)
+    sum0 += x[element] * block_element(row_weights[element / kElements], element % kElements);
   float sum = (sum0 + sum1) + (sum2 + sum3);
 
   if constexpr (kThreadsPerRow <= 32) {
@@ -75,12 +72,10 @@ __global__ void matvec_kernel(const Block* weights, const float* x, float* y,
   }
 }
 
-// A few 32-element chunks per thread, rounded to warp granularity, capped at
-// one block.
+// ~8 elements per thread, rounded to warp granularity, capped at one block.
 inline int threads_per_row(std::uint64_t cols) {
-  const int chunks = static_cast<int>(cols / kChunkElements);
   int tpr = 32;
-  while (tpr < kThreads && chunks > tpr * 4) tpr *= 2;
+  while (tpr < kThreads && cols > static_cast<std::uint64_t>(tpr) * 8) tpr *= 2;
   return tpr;
 }
 

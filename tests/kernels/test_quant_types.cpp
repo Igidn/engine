@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
-#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -248,55 +247,6 @@ void test_matvec_reference() {
 
 }  // namespace
 
-template <typename Block>
-void check_chunk_dot(const char* name) {
-    std::mt19937 rng(1234 + static_cast<unsigned>(sizeof(Block)));
-    std::uniform_int_distribution<int> byte(0, 255);
-    std::uniform_real_distribution<float> value(-1.0f, 1.0f);
-    constexpr int kElements = static_cast<int>(engine::BlockTraits<Block>::kElements);
-    constexpr int kChunk = engine::ChunkDot<Block>::kChunk;
-    constexpr int kChunks = engine::ChunkDot<Block>::kChunksPerBlock;
-    int compared = 0;
-    int failed = 0;
-    float worst = 0.0f;
-    for (int trial = 0; trial < 8; ++trial) {
-        Block block{};
-        auto* bytes = reinterpret_cast<std::uint8_t*>(&block);
-        for (std::size_t i = 0; i < sizeof(Block); ++i)
-            bytes[i] = static_cast<std::uint8_t>(byte(rng));
-        std::vector<float> x(kElements);
-        for (float& v : x) v = value(rng);
-        for (int chunk = 0; chunk < kChunks; ++chunk) {
-            float expected = 0.0f;
-            for (int i = 0; i < kChunk; ++i)
-                expected += x[i] * engine::block_element(block, chunk * kChunk + i);
-            const float actual = engine::ChunkDot<Block>::dot(block, chunk, x.data());
-            if (!std::isfinite(expected) || !std::isfinite(actual)) continue;
-            ++compared;
-            const float error = std::fabs(expected - actual) / (1.0f + std::fabs(expected));
-            worst = std::fmax(worst, error);
-            if (error > 1e-5f) ++failed;
-        }
-    }
-    std::printf("%-12s chunks %d compared %3d failed %2d worst rel %.3e\n", name,
-                kChunks, compared, failed, worst);
-    CHECK(compared > 0);
-    CHECK(failed == 0);
-}
-
-void test_chunk_dot() {
-    check_chunk_dot<engine::BlockQ4_0>("q4_0");
-    check_chunk_dot<engine::BlockQ8_0>("q8_0");
-    check_chunk_dot<engine::BlockIQ4Nl>("iq4_nl");
-    check_chunk_dot<engine::BlockIQ4Xs>("iq4_xs");
-    check_chunk_dot<engine::BlockIQ2Xxs>("iq2_xxs");
-    check_chunk_dot<engine::BlockIQ2Xs>("iq2_xs");
-    check_chunk_dot<engine::BlockIQ2S>("iq2_s");
-    check_chunk_dot<engine::BlockQ4K>("q4_k");
-    check_chunk_dot<engine::BlockQ6K>("q6_k");
-    check_chunk_dot<engine::BlockF32>("f32");
-}
-
 int main() {
     test_block_sizes_and_traits();
     test_half_conversion();
@@ -306,7 +256,6 @@ int main() {
     test_iq_super_blocks();
     test_bf16();
     test_matvec_reference();
-    test_chunk_dot();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;
