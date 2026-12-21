@@ -2515,16 +2515,16 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
         static_cast<int>(plan_.expert_ff), static_cast<int>(hidden),
         static_cast<int>(top_k), stream_);
   } else {
-  launch_expert_rows(gate_type,
-                     device_weight(layer.moe.gate_exps.tensor), batch_.mixed,
-                     batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
-                     batch_.expert_gate, experts, static_cast<int>(plan_.expert_ff),
-                     static_cast<int>(hidden), static_cast<int>(top_k), false, stream_);
-  launch_expert_rows(up_type,
-                     device_weight(layer.moe.up_exps.tensor), batch_.mixed,
-                     batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
-                     batch_.expert_gate, experts, static_cast<int>(plan_.expert_ff),
-                     static_cast<int>(hidden), static_cast<int>(top_k), true, stream_);
+    launch_expert_rows(gate_type, device_weight(layer.moe.gate_exps.tensor),
+                       batch_.mixed, batch_.expert_counts, batch_.expert_offsets,
+                       batch_.assignments, batch_.expert_gate, experts,
+                       static_cast<int>(plan_.expert_ff), static_cast<int>(hidden),
+                       static_cast<int>(top_k), false, stream_);
+    launch_expert_rows(up_type, device_weight(layer.moe.up_exps.tensor), batch_.mixed,
+                       batch_.expert_counts, batch_.expert_offsets,
+                       batch_.assignments, batch_.expert_gate, experts,
+                       static_cast<int>(plan_.expert_ff), static_cast<int>(hidden),
+                       static_cast<int>(top_k), true, stream_);
   }
   launch_expert_down(layer.moe.down_exps.tensor->quant_type,
                      device_weight(layer.moe.down_exps.tensor), batch_.expert_gate,
