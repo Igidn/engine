@@ -319,12 +319,14 @@ Landed this round:
   binary (8K: 48/48, KL 0.107925). API at 8K: decode p50 19.564 -> 23.252
   tok/s (+18.9%), TPOT 51 -> 43 ms; TTFT 128.4 -> 131.5 s (noise; no prefill
   win claimed). At 2K: 26.138 -> 26.028 tok/s, TTFT 20.08 -> 19.73 s.
-- **#8 gate/up fusion** (`94acc65`). Gate and up share a quant type in this
-  model (both IQ2_XXS), so one block computes both row dots and writes
-  `silu(gate) * up`; the expressions are unchanged, so the activation is
-  bit-identical (smoke byte-identical). API at 2K: decode 26.123 -> 26.107
-  tok/s, TTFT 19.81 -> 19.72 s - a launch and one activation round trip less,
-  but no measurable wall-time win.
+- **#8 gate/up fusion** (`94acc65`, `4bf55c4`). Gate and up share a quant
+  type in this model (both IQ2_XXS), so one block computes both row dots and
+  writes `silu(gate) * up`; the expressions are unchanged, so the activation
+  is bit-identical (smoke byte-identical). Decode (`94acc65`): 2K decode
+  26.123 -> 26.107 tok/s, TTFT 19.81 -> 19.72 s - no measurable wall-time
+  win. Grouped prefill (`4bf55c4`): 2K TTFT 19.75 -> 18.67 s (-5.4%),
+  aggregate 2.889 -> 3.038 tok/s, decode unchanged - the x tile is loaded
+  once for both dots and the gate activation no longer round-trips.
 
 Attempted and reverted:
 
