@@ -330,6 +330,17 @@ Landed this round:
   aggregate 2.889 -> 3.038 tok/s, decode unchanged - the x tile is loaded
   once for both dots and the gate activation no longer round-trips.
 
+Golden gate on the final build (`engine-r13-moepair`, q8_0 KV,
+`--host-pool-bytes 2GiB`): smoke 56.52% top-1, KL 10.29 (unchanged); all
+three long entries pass `gate.py` - long-needle-8k 48/48 KL 0.1079 (81.7 s),
+long-chat-recall 20/20 KL 0.00655 (118.1 s), long-needle-32k 8/8 KL 0.3577
+(343.1 s through the mapped host tier). The 8K and 32K streams are
+byte-identical to the Round 12 binary's; the walls dropped from Round 11's
+119 / 170 / 537 s. Compared directly against the V100 llama.cpp oracle, the
+engine is 75/76 top-1 with KL mean 0.0982: the two implementations agree with
+each other far better than either agrees with the T4 capture, which is the
+cross-GPU noise the statistical gate budgets for.
+
 Attempted and reverted:
 
 - **#3 half2 V accumulation**. `__hfma2` over dimension pairs with an fp16
