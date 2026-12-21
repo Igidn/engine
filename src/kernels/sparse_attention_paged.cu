@@ -100,29 +100,19 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
     return;
   }
 
-  // Eight lanes per token: lanes cover the head's slice of the row in
-  // coalesced steps and a three-step shuffle reduces the dot. Four tokens per
-  // warp are in flight, sixteen per block.
-  constexpr int kLanesPerToken = 8;
-  constexpr int kTokensPerWarp = 32 / kLanesPerToken;
-  constexpr int kTokensInFlight = kWarps * kTokensPerWarp;
-  const int lane_in_token = lane % kLanesPerToken;
-  const int token_in_warp = lane / kLanesPerToken;
+  // One warp per token: lanes cover the head's slice of the row in coalesced
+  // 32-wide steps and reduce the dot with shuffles.
   const float scale = rsqrtf(static_cast<float>(head_dim));
-  for (int base = 0; base < count; base += kTokensInFlight) {
-    const int i = base + warp * kTokensPerWarp + token_in_warp;
+  for (int i = warp; i < count; i += kWarps) {
+    const std::uint8_t* row = row_ptrs[i];
     float dot = 0.0f;
-    if (i < count) {
-      const std::uint8_t* row = row_ptrs[i];
-      for (int d = lane_in_token; d < head_dim; d += kLanesPerToken)
-        dot += q[head * head_dim + d] *
-               Codec::element(row, static_cast<std::uint32_t>(kv_head * head_dim + d));
-    }
-    // Every lane group of the warp must reach the shuffles together.
+    for (int d = lane; d < head_dim; d += 32)
+      dot += q[head * head_dim + d] *
+             Codec::element(row, static_cast<std::uint32_t>(kv_head * head_dim + d));
 #pragma unroll
-    for (int offset = kLanesPerToken / 2; offset > 0; offset /= 2)
-      dot += __shfl_down_sync(0xffffffffu, dot, offset, kLanesPerToken);
-    if (i < count && lane_in_token == 0) scores[i] = dot * scale;
+    for (int offset = 16; offset > 0; offset /= 2)
+      dot += __shfl_down_sync(0xffffffffu, dot, offset);
+    if (lane == 0) scores[i] = dot * scale;
   }
   __syncthreads();
 
@@ -132,12 +122,11 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
   for (int i = threadIdx.x; i < count; i += blockDim.x) scores[i] /= total;
   __syncthreads();
 
-  // Each warp accumulates its slice of the attended tokens for every d (lanes
-  // cover d strided by 32, so every warp covers all of head_dim), then the
-  // warps' partials are summed per d.
+  // Each warp accumulates its slice of the attended tokens for every d, then
+  // the warps' partials are summed per d.
   const int begin = static_cast<int>(static_cast<std::int64_t>(warp) * count / kWarps);
   const int end = static_cast<int>(static_cast<std::int64_t>(warp + 1) * count / kWarps);
-  for (int d = lane; d < head_dim; d += 32) {
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
     float acc = 0.0f;
     for (int i = begin; i < end; ++i)
       acc += scores[i] * Codec::element(
