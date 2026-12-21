@@ -60,6 +60,27 @@ void test_basic_lifecycle() {
     CHECK(scheduler.step().items.empty());
 }
 
+void test_teacher_forcing() {
+    engine::Scheduler scheduler(
+        {.chunked_prefill_tokens = 8, .max_running_seqs = 4, .eog_tokens = {5}});
+    const engine::SeqId id = scheduler.submit({{1, 2, 3}, 0, {5, 7}});
+
+    engine::EngineStepInput input = scheduler.step();
+    CHECK(!input.items[0].decode);
+    scheduler.on_step_done(output_for(id, 4));  // argmax 4, forced 5
+    CHECK((scheduler.generated(id) == std::vector<engine::TokenId>{5}));
+    CHECK(!scheduler.finished(id));  // 5 is an EOG token, but it was forced
+
+    input = scheduler.step();
+    CHECK(input.items.size() == 1);
+    CHECK(input.items[0].decode);
+    CHECK(input.items[0].tokens[0] == 5);
+    scheduler.on_step_done(output_for(id, 6));  // argmax 6, forced 7
+    CHECK((scheduler.generated(id) == std::vector<engine::TokenId>{5, 7}));
+    CHECK(scheduler.finished(id));
+    CHECK(scheduler.step().items.empty());
+}
+
 void test_chunked_prefill() {
     engine::Scheduler scheduler({.chunked_prefill_tokens = 4, .max_running_seqs = 1});
     const engine::SeqId id =
@@ -278,6 +299,7 @@ void test_release_tracking() {
 
 int main() {
     test_basic_lifecycle();
+    test_teacher_forcing();
     test_chunked_prefill();
     test_decode_first();
     test_admission_limits();

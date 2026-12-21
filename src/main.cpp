@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -30,6 +31,7 @@ struct CliOptions {
     std::string golden_entry;
     std::filesystem::path output;
     std::uint32_t top_k = 20;
+    bool teacher_forced = false;
     bool help = false;
 };
 
@@ -43,6 +45,9 @@ Run modes:
                                engine output JSONL for compare_golden
   --golden-suite NAME          restrict --golden to a suite (repeatable)
   --golden-entry ID            replay only one golden entry
+  --teacher-forced             replay each golden entry's recorded tokens as a
+                               fixed continuation, comparing per-position
+                               distributions instead of the greedy stream
   --output FILE                write the JSONL report to FILE (default stdout)
   --max-new-tokens N           generation cap (default 64; golden entries use
                                their recorded n_predict_requested)
@@ -100,6 +105,8 @@ CliOptions parse_cli(int argc, char** argv, std::vector<std::string>& passthroug
             options.suites.push_back(take_value(argc, argv, i, "golden-suite"));
         } else if (matches(argument, "golden-entry")) {
             options.golden_entry = take_value(argc, argv, i, "golden-entry");
+        } else if (argument == "--teacher-forced") {
+            options.teacher_forced = true;
         } else if (matches(argument, "output")) {
             options.output = take_value(argc, argv, i, "output");
         } else if (matches(argument, "top-k-logprobs")) {
@@ -136,40 +143,80 @@ std::vector<std::pair<engine::TokenId, float>> log_softmax(
     return distribution;
 }
 
+engine::TokenId argmax(const std::vector<float>& logits) {
+    engine::TokenId best = -1;
+    float best_value = -std::numeric_limits<float>::infinity();
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        if (logits[i] > best_value) {
+            best_value = logits[i];
+            best = static_cast<engine::TokenId>(i);
+        }
+    }
+    return best;
+}
+
+engine::JsonValue token_record(const std::vector<float>& logits,
+                               engine::TokenId token,
+                               std::uint32_t top_k) {
+    std::map<std::string, engine::JsonValue> record;
+    record["token_id"] = engine::JsonValue::number(token);
+    if (logits.empty()) return engine::JsonValue::object(std::move(record));
+
+    const auto distribution = log_softmax(logits);
+    auto ranked = distribution;
+    std::partial_sort(ranked.begin(),
+                      ranked.begin() + static_cast<long>(std::min<std::size_t>(
+                          top_k, ranked.size())),
+                      ranked.end(),
+                      [](const auto& a, const auto& b) { return a.second > b.second; });
+    ranked.resize(std::min<std::size_t>(top_k, ranked.size()));
+    std::vector<engine::JsonValue> top;
+    top.reserve(ranked.size());
+    for (const auto& [candidate, logprob] : ranked) {
+        top.push_back(engine::JsonValue::object({
+            {"token_id", engine::JsonValue::number(candidate)},
+            {"logprob", engine::JsonValue::number(logprob)},
+        }));
+    }
+    if (token >= 0 && static_cast<std::size_t>(token) < distribution.size())
+        record["logprob"] = engine::JsonValue::number(distribution[token].second);
+    record["top_logprobs"] = engine::JsonValue::array(std::move(top));
+    return engine::JsonValue::object(std::move(record));
+}
+
 engine::JsonValue engine_output_record(const std::string& id,
                                        const engine::GenerationTrace& trace,
                                        std::uint32_t top_k) {
     std::vector<engine::JsonValue> tokens;
     tokens.reserve(trace.tokens.size());
     for (std::size_t i = 0; i < trace.tokens.size(); ++i) {
-        std::map<std::string, engine::JsonValue> record;
-        const engine::TokenId token = trace.tokens[i];
-        record["token_id"] = engine::JsonValue::number(token);
-        if (i < trace.logits.size() && !trace.logits[i].empty()) {
-            const auto distribution = log_softmax(trace.logits[i]);
-            auto ranked = distribution;
-            std::partial_sort(ranked.begin(),
-                              ranked.begin() + static_cast<long>(std::min<std::size_t>(
-                                  top_k, ranked.size())),
-                              ranked.end(),
-                              [](const auto& a, const auto& b) { return a.second > b.second; });
-            ranked.resize(std::min<std::size_t>(top_k, ranked.size()));
-            std::vector<engine::JsonValue> top;
-            top.reserve(ranked.size());
-            for (const auto& [candidate, logprob] : ranked) {
-                top.push_back(engine::JsonValue::object({
-                    {"token_id", engine::JsonValue::number(candidate)},
-                    {"logprob", engine::JsonValue::number(logprob)},
-                }));
-            }
-            if (token >= 0 && static_cast<std::size_t>(token) < distribution.size())
-                record["logprob"] = engine::JsonValue::number(distribution[token].second);
-            record["top_logprobs"] = engine::JsonValue::array(std::move(top));
-        }
-        tokens.push_back(engine::JsonValue::object(std::move(record)));
+        const std::vector<float> empty;
+        tokens.push_back(token_record(i < trace.logits.size() ? trace.logits[i] : empty,
+                                      trace.tokens[i], top_k));
     }
     return engine::JsonValue::object({
         {"id", engine::JsonValue::string(id)},
+        {"generated_tokens", engine::JsonValue::array(std::move(tokens))},
+    });
+}
+
+// One record per position that predicted a forced token: token_id is the
+// model's own greedy choice given the golden prefix, so top-1 still measures
+// prediction accuracy while the stream can never leave the golden context.
+engine::JsonValue teacher_forced_output_record(const std::string& id,
+                                               const engine::GenerationTrace& trace,
+                                               std::uint32_t top_k) {
+    std::vector<engine::JsonValue> tokens;
+    tokens.reserve(trace.tokens.size());
+    for (std::size_t i = 0; i < trace.tokens.size(); ++i) {
+        const std::vector<float> empty;
+        const std::vector<float>& logits = i < trace.logits.size() ? trace.logits[i] : empty;
+        const engine::TokenId token = logits.empty() ? trace.tokens[i] : argmax(logits);
+        tokens.push_back(token_record(logits, token, top_k));
+    }
+    return engine::JsonValue::object({
+        {"id", engine::JsonValue::string(id)},
+        {"teacher_forced", engine::JsonValue::boolean(true)},
         {"generated_tokens", engine::JsonValue::array(std::move(tokens))},
     });
 }
@@ -217,6 +264,27 @@ int run_golden(engine::Engine& engine, const CliOptions& options) {
             std::vector<engine::TokenId> prompt;
             for (const engine::JsonValue& id : record.at("prompt_token_ids").as_array())
                 prompt.push_back(static_cast<engine::TokenId>(id.as_number()));
+
+            if (options.teacher_forced) {
+                std::vector<engine::TokenId> continuation;
+                if (const engine::JsonValue* recorded = record.find("generated_tokens");
+                    recorded != nullptr && !recorded->is_null()) {
+                    for (const engine::JsonValue& token : recorded->as_array())
+                        continuation.push_back(static_cast<engine::TokenId>(
+                            token.at("token_id").as_number()));
+                }
+                if (continuation.empty())
+                    throw std::runtime_error("golden entry " +
+                                             record.at("id").as_string() +
+                                             " has no recorded continuation");
+                const engine::GenerationTrace trace =
+                    engine.generate_forced(prompt, continuation);
+                *out << engine::to_json(teacher_forced_output_record(
+                             record.at("id").as_string(), trace, options.top_k))
+                     << "\n";
+                out->flush();
+                continue;
+            }
 
             std::uint32_t max_tokens = options.max_new_tokens;
             if (const engine::JsonValue* recorded = record.find("n_predict_requested");

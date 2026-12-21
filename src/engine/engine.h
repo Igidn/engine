@@ -98,6 +98,12 @@ class Engine {
   // max_tokens > 0. Throws std::runtime_error when generation stalls.
   GenerationTrace generate(std::span<const TokenId> prompt, std::uint32_t max_tokens);
 
+  // Teacher forcing: prefills `prompt`, then feeds `continuation` token by
+  // token instead of sampling, capturing the logits that predicted each one.
+  // The returned trace's tokens are the forced ones.
+  GenerationTrace generate_forced(std::span<const TokenId> prompt,
+                                  std::span<const TokenId> continuation);
+
   const EngineConfig& config() const;
   const Tokenizer& tokenizer() const;
   Scheduler& scheduler();
@@ -107,6 +113,10 @@ class Engine {
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+
+  GenerationTrace generate_impl(std::span<const TokenId> prompt,
+                                std::uint32_t max_tokens,
+                                std::vector<TokenId> forced);
 };
 
 }  // namespace engine

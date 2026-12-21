@@ -27,6 +27,10 @@ struct SchedulerConfig {
 struct SchedulerRequest {
   std::vector<TokenId> prompt;
   std::uint32_t max_tokens = 0;  // 0 = unlimited
+  // Teacher forcing: when non-empty, these tokens are appended instead of the
+  // sampled ones, the end-of-generation stop is disabled, and the sequence
+  // finishes after the last forced token (max_tokens is ignored).
+  std::vector<TokenId> forced;
 };
 
 enum class PreemptionMode { Recompute, Snapshot };
@@ -85,6 +89,9 @@ class Scheduler {
     std::uint32_t context_len = 0;
     std::uint32_t prefilled = 0;
     std::uint32_t max_tokens = 0;
+    // Remaining teacher-forced tokens (see SchedulerRequest::forced).
+    std::vector<TokenId> forced;
+    std::size_t forced_next = 0;
     std::uint64_t logical_reservation = 0;
     bool admitted = false;
     bool finished = false;

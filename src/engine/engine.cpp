@@ -68,7 +68,7 @@ SeqId SchedulerGenerationService::submit(Request request) {
   SeqId seq = kInvalidSeqId;
   {
     std::lock_guard<std::mutex> lock(scheduler_mutex_);
-    seq = scheduler_.submit({std::move(request.prompt), request.max_tokens});
+    seq = scheduler_.submit({std::move(request.prompt), request.max_tokens, {}});
   }
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -478,6 +478,19 @@ void Engine::stop() {
 }
 
 GenerationTrace Engine::generate(std::span<const TokenId> prompt, std::uint32_t max_tokens) {
+  return generate_impl(prompt, max_tokens, {});
+}
+
+GenerationTrace Engine::generate_forced(std::span<const TokenId> prompt,
+                                        std::span<const TokenId> continuation) {
+  if (continuation.empty()) throw std::invalid_argument("engine: empty continuation");
+  return generate_impl(prompt, static_cast<std::uint32_t>(continuation.size()),
+                       std::vector<TokenId>(continuation.begin(), continuation.end()));
+}
+
+GenerationTrace Engine::generate_impl(std::span<const TokenId> prompt,
+                                      std::uint32_t max_tokens,
+                                      std::vector<TokenId> forced) {
   if (prompt.empty()) throw std::invalid_argument("engine: empty prompt");
   if (max_tokens == 0) throw std::invalid_argument("engine: max_tokens must be > 0");
   impl_->initialize();
@@ -487,7 +500,8 @@ GenerationTrace Engine::generate(std::span<const TokenId> prompt, std::uint32_t 
   {
     std::lock_guard<std::mutex> lock(impl_->scheduler_mutex);
     seq = impl_->scheduler->submit(
-        {std::vector<TokenId>(prompt.begin(), prompt.end()), max_tokens});
+        {std::vector<TokenId>(prompt.begin(), prompt.end()), max_tokens,
+         std::move(forced)});
   }
 
   GenerationTrace trace;

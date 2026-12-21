@@ -26,8 +26,11 @@ void Scheduler::remove(std::deque<SeqId>& queue, SeqId seq) {
 SeqId Scheduler::submit(SchedulerRequest request) {
   if (request.prompt.empty())
     throw std::invalid_argument("Scheduler::submit: empty prompt");
+  const std::uint32_t max_tokens =
+      request.forced.empty() ? request.max_tokens
+                             : static_cast<std::uint32_t>(request.forced.size());
   const std::uint64_t reservation =
-      request.prompt.size() + static_cast<std::uint64_t>(request.max_tokens);
+      request.prompt.size() + static_cast<std::uint64_t>(max_tokens);
   if (config_.max_logical_tokens != 0 && reservation > config_.max_logical_tokens)
     throw std::invalid_argument("Scheduler::submit: request exceeds the logical budget");
 
@@ -37,7 +40,8 @@ SeqId Scheduler::submit(SchedulerRequest request) {
   state.seq.state = SeqState::Waiting;
   state.history = std::move(request.prompt);
   state.context_len = static_cast<std::uint32_t>(state.history.size());
-  state.max_tokens = request.max_tokens;
+  state.max_tokens = max_tokens;
+  state.forced = std::move(request.forced);
   state.logical_reservation = reservation;
   requests_.emplace(id, std::move(state));
   waiting_.push_back(id);
@@ -129,13 +133,16 @@ void Scheduler::on_step_done(const EngineStepOutput& output) {
     const bool context_complete = record.decode || state.prefilled >= state.context_len;
     if (!context_complete || result->next_token_logits.empty()) continue;
 
-    const TokenId next = argmax(result->next_token_logits);
+    const bool forced_step = state.forced_next < state.forced.size();
+    const TokenId next = forced_step ? state.forced[state.forced_next++]
+                                     : argmax(result->next_token_logits);
     if (next == kInvalidTokenId) continue;
     state.history.push_back(next);
     state.generated.push_back(next);
     // The end-of-generation token is part of the stream (llama.cpp emits it
-    // too, with empty text) and then finishes the sequence.
-    if (is_eog(next) ||
+    // too, with empty text) and then finishes the sequence. A teacher-forced
+    // stream ignores it: the continuation is fixed and runs to its end.
+    if ((!forced_step && is_eog(next)) ||
         (state.max_tokens != 0 && state.generated.size() >= state.max_tokens))
       finish_request(state);
   }
