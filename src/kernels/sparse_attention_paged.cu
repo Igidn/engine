@@ -71,8 +71,11 @@ struct AddOp {
   __device__ float operator()(float a, float b) const { return a + b; }
 };
 
-// One block per (attended token, KV head): decode the token's K and V slices
-// into the dense scratch. Codec is KvCodecQ8_0 or KvCodecQ4_0.
+// One block per (token tile, KV head): decode the tile's K and V slices into
+// the dense scratch. Codec is KvCodecQ8_0 or KvCodecQ4_0. A tile of tokens per
+// block keeps the launch at a few hundred blocks instead of one per token.
+constexpr int kGatherTokensPerBlock = 8;
+
 template <typename Codec>
 __global__ void gather_selected_kv_kernel(const BlockTableEntry* table,
                                           SelectionParams selection,
@@ -81,28 +84,30 @@ __global__ void gather_selected_kv_kernel(const BlockTableEntry* table,
                                           std::uint64_t block_bytes, KvRowLayout rows,
                                           int seq_len, int count, int head_dim,
                                           float* k_scratch, float* v_scratch) {
-  const int i = blockIdx.x;
   const int kv_head = blockIdx.y;
+  const int first = blockIdx.x * kGatherTokensPerBlock;
   const int full = selection.n_blocks * static_cast<int>(kIndexerBlockTokens);
-  const int block = i < full ? selection.block_ids[i / static_cast<int>(kIndexerBlockTokens)]
-                            : selection.partial_block;
-  const int token = block * static_cast<int>(kIndexerBlockTokens) +
-                    i % static_cast<int>(kIndexerBlockTokens);
-  if (token >= seq_len) return;
-
-  const BlockTableEntry entry = table[token / static_cast<int>(kPhysicalBlockTokens)];
-  const std::uint8_t* base = entry.tier == BlockTier::Gpu ? gpu_pool : host_pool;
-  const std::uint8_t* row = base + entry.physical_slot * block_bytes +
-                           static_cast<std::uint64_t>(token % kPhysicalBlockTokens) *
-                               rows.row_bytes();
-  const std::int64_t offset = (static_cast<std::int64_t>(kv_head) * count + i) * head_dim;
-  float* k_dst = k_scratch + offset;
-  float* v_dst = v_scratch + offset;
   const std::uint32_t k_base = static_cast<std::uint32_t>(kv_head * head_dim);
   const std::uint32_t v_base = rows.kv_dim + static_cast<std::uint32_t>(kv_head * head_dim);
-  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-    k_dst[d] = Codec::element(row, k_base + static_cast<std::uint32_t>(d));
-    v_dst[d] = Codec::element(row, v_base + static_cast<std::uint32_t>(d));
+  for (int i = first; i < first + kGatherTokensPerBlock && i < count; ++i) {
+    const int block = i < full ? selection.block_ids[i / static_cast<int>(kIndexerBlockTokens)]
+                              : selection.partial_block;
+    const int token = block * static_cast<int>(kIndexerBlockTokens) +
+                      i % static_cast<int>(kIndexerBlockTokens);
+    if (token >= seq_len) continue;
+
+    const BlockTableEntry entry = table[token / static_cast<int>(kPhysicalBlockTokens)];
+    const std::uint8_t* base = entry.tier == BlockTier::Gpu ? gpu_pool : host_pool;
+    const std::uint8_t* row = base + entry.physical_slot * block_bytes +
+                             static_cast<std::uint64_t>(token % kPhysicalBlockTokens) *
+                                 rows.row_bytes();
+    const std::int64_t offset = (static_cast<std::int64_t>(kv_head) * count + i) * head_dim;
+    float* k_dst = k_scratch + offset;
+    float* v_dst = v_scratch + offset;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+      k_dst[d] = Codec::element(row, k_base + static_cast<std::uint32_t>(d));
+      v_dst[d] = Codec::element(row, v_base + static_cast<std::uint32_t>(d));
+    }
   }
 }
 
@@ -199,7 +204,9 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
   const int head_dim_int = static_cast<int>(head_dim);
   float* v_scratch = scratch + static_cast<std::int64_t>(kv_heads) * count * head_dim_int;
   if (count > 0) {
-    const dim3 gather_grid(static_cast<unsigned>(count), kv_heads);
+    const dim3 gather_grid(static_cast<unsigned>((count + kGatherTokensPerBlock - 1) /
+                                                 kGatherTokensPerBlock),
+                           kv_heads);
     if (rows.dtype == KvDtype::Q8_0) {
       gather_selected_kv_kernel<KvCodecQ8_0><<<gather_grid, kThreads, 0, cuda_stream>>>(
           table_device, params, gpu_pool, host_pool, block_bytes, rows,
