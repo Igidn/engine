@@ -2371,6 +2371,10 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
     const std::int64_t last = count - 1;
     dump("ffn_moe_logits-" + il, batch_.router + last * plan_.n_experts, plan_.n_experts);
     dump("ffn_moe_weights-" + il, batch_.expert_scales + last * top_k, top_k);
+    dump("dbg_ids-" + il, reinterpret_cast<const float*>(batch_.expert_ids + last * top_k), top_k);
+    dump("dbg_gate-" + il, batch_.expert_gate + last * top_k * plan_.expert_ff,
+         top_k * plan_.expert_ff);
+    dump("dbg_down-" + il, batch_.expert_down + last * top_k * hidden, top_k * hidden);
     dump("ffn_moe_plus_shexp-" + il, batch_.moe_out + last * hidden, hidden);
     dump("ffn_shexp-" + il, batch_.shared_out + last * hidden, hidden);
     dump("shared_expert_gate-" + il, batch_.shared_scale + last, 1);
@@ -2401,6 +2405,9 @@ void CudaLayerOps::moe(LayerContext& ctx) {
       const std::string il = std::to_string(ctx.layer);
       dump("ffn_moe_logits-" + il, router_, plan_.n_experts);
       dump("ffn_moe_weights-" + il, expert_scales_, plan_.top_k);
+      dump("dbg_ids-" + il, reinterpret_cast<const float*>(expert_ids_), plan_.top_k);
+      dump("dbg_gate-" + il, expert_gate_, plan_.top_k * plan_.expert_ff);
+      dump("dbg_down-" + il, expert_down_, plan_.top_k * plan_.hidden_dim);
       // moe_out_ is already the routed sum plus the gated shared expert.
       dump("ffn_moe_plus_shexp-" + il, moe_out_, plan_.hidden_dim);
       dump("ffn_shexp-" + il, shared_out_, plan_.hidden_dim);
