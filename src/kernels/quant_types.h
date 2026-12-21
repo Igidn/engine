@@ -665,7 +665,7 @@ struct ChunkDot<BlockIQ2Xs> {
         const int il = 2 * pair + k;
         const std::uint16_t q = block.qs[4 * chunk + il];
         sum += d * grid_group_dot(quant_tables::iq2xs_grid[q & 511],
-                                  static_cast<std::uint8_t>(q >> 9), x + 8 * il);
+                                  quant_tables::ksigns_iq2xs[q >> 9], x + 8 * il);
       }
     }
     return sum;
