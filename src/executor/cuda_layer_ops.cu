@@ -217,6 +217,156 @@ __global__ void moe_reduce_batch_kernel(float* out, const float* down,
       acc + shared_out[static_cast<std::int64_t>(t) * hidden + i] * gate;
 }
 
+// ---------------------------------------------------- grouped routed experts
+//
+// A chunk routes every token to top_k experts; the same expert row then serves
+// all its assigned tokens. The assignments are bucketed by expert on the
+// device (count, prefix sum, atomic scatter into sorted order), and one block
+// per (expert, output row) walks its bucket so the weight row is dequantized
+// once per eight assignments instead of once per assignment.
+
+__global__ void moe_count_assignments_kernel(const std::uint32_t* ids, int total,
+                                             int* counts) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += blockDim.x * gridDim.x)
+    atomicAdd(&counts[ids[i]], 1);
+}
+
+__global__ void moe_prefix_sum_kernel(const int* counts, int* offsets, int* cursor,
+                                      int experts) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  int sum = 0;
+  for (int i = 0; i < experts; ++i) {
+    offsets[i] = sum;
+    cursor[i] = sum;
+    sum += counts[i];
+  }
+}
+
+__global__ void moe_scatter_assignments_kernel(const std::uint32_t* ids,
+                                               const int* offsets, int* cursor,
+                                               int* assignments, int total) {
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total;
+       i += blockDim.x * gridDim.x) {
+    const int expert = static_cast<int>(ids[i]);
+    const int position = atomicAdd(&cursor[expert], 1);
+    assignments[offsets[expert] + position] = i;
+  }
+}
+
+constexpr int kMoeTokenTile = 8;
+
+// Block-wide sums of the kMoeTokenTile accumulators each thread holds.
+__device__ void moe_reduce_tile(float* accumulators, float* shared,
+                                float* result) {
+  constexpr int kWarps = kThreads / 32;
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+#pragma unroll
+  for (int t = 0; t < kMoeTokenTile; ++t) {
+    float value = accumulators[t];
+#pragma unroll
+    for (int offset = 16; offset > 0; offset /= 2)
+      value += __shfl_down_sync(0xffffffffu, value, offset);
+    if (lane == 0) shared[t * kWarps + warp] = value;
+  }
+  __syncthreads();
+  if (threadIdx.x < kMoeTokenTile) {
+    float sum = 0.0f;
+    for (int w = 0; w < kWarps; ++w) sum += shared[threadIdx.x * kWarps + w];
+    result[threadIdx.x] = sum;
+  }
+  __syncthreads();
+}
+
+// One (expert, row) of a gate or up stack over the expert's assignment bucket.
+// The weight row is dequantized once per tile of eight tokens; with
+// multiply_silu the previous kernel's gate value is gated and overwritten.
+template <typename Block>
+__global__ void moe_expert_rows_kernel(const Block* weights, const float* x,
+                                       const int* counts, const int* offsets,
+                                       const int* assignments, float* out,
+                                       int rows, int cols, int top_k,
+                                       bool multiply_silu) {
+  constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  const int expert = blockIdx.x / rows;
+  const int row = blockIdx.x % rows;
+  const int assigned = counts[expert];
+  if (assigned == 0) return;
+  const int blocks_per_row = cols / kElements;
+  const Block* weight_row =
+      weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
+  const int per_thread = cols / blockDim.x;
+  __shared__ float shared[kMoeTokenTile * (kThreads / 32)];
+  __shared__ float sums[kMoeTokenTile];
+
+  for (int tile_start = 0; tile_start < assigned; tile_start += kMoeTokenTile) {
+    const int tile = min(kMoeTokenTile, assigned - tile_start);
+    float accumulators[kMoeTokenTile] = {};
+    for (int j = 0; j < per_thread; ++j) {
+      const int element = threadIdx.x + j * blockDim.x;
+      const float weight = block_element(weight_row[element / kElements],
+                                         element % kElements);
+      for (int t = 0; t < tile; ++t) {
+        const int assignment = assignments[offsets[expert] + tile_start + t];
+        const int token = assignment / top_k;
+        accumulators[t] += weight * x[static_cast<std::int64_t>(token) * cols + element];
+      }
+    }
+    moe_reduce_tile(accumulators, shared, sums);
+    if (threadIdx.x < tile) {
+      const int position = offsets[expert] + tile_start + threadIdx.x;
+      float value = sums[threadIdx.x];
+      if (multiply_silu) {
+        const float gate = out[static_cast<std::int64_t>(position) * rows + row];
+        value = (gate / (1.0f + expf(-gate))) * value;
+      }
+      out[static_cast<std::int64_t>(position) * rows + row] = value;
+    }
+    __syncthreads();
+  }
+}
+
+// One (expert, row) of the down stack: the activation rows are stored in
+// sorted-expert order, the result goes back to the assignment's own row.
+template <typename Block>
+__global__ void moe_expert_down_kernel(const Block* weights, const float* act,
+                                       const int* counts, const int* offsets,
+                                       const int* assignments, float* out,
+                                       int rows, int cols) {
+  constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  const int expert = blockIdx.x / rows;
+  const int row = blockIdx.x % rows;
+  const int assigned = counts[expert];
+  if (assigned == 0) return;
+  const int blocks_per_row = cols / kElements;
+  const Block* weight_row =
+      weights + (static_cast<std::int64_t>(expert) * rows + row) * blocks_per_row;
+  const int per_thread = cols / blockDim.x;
+  __shared__ float shared[kMoeTokenTile * (kThreads / 32)];
+  __shared__ float sums[kMoeTokenTile];
+
+  for (int tile_start = 0; tile_start < assigned; tile_start += kMoeTokenTile) {
+    const int tile = min(kMoeTokenTile, assigned - tile_start);
+    float accumulators[kMoeTokenTile] = {};
+    for (int j = 0; j < per_thread; ++j) {
+      const int element = threadIdx.x + j * blockDim.x;
+      const float weight = block_element(weight_row[element / kElements],
+                                         element % kElements);
+      for (int t = 0; t < tile; ++t)
+        accumulators[t] +=
+            weight * act[static_cast<std::int64_t>(offsets[expert] + tile_start + t) * cols +
+                         element];
+    }
+    moe_reduce_tile(accumulators, shared, sums);
+    if (threadIdx.x < tile) {
+      const int position = offsets[expert] + tile_start + threadIdx.x;
+      out[static_cast<std::int64_t>(assignments[position]) * rows + row] = sums[threadIdx.x];
+    }
+    __syncthreads();
+  }
+}
+
 __global__ void broadcast_kernel(float* out, const float* value, int n, int copies) {
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= n * copies) return;
@@ -573,6 +723,81 @@ void launch_down(const std::uint8_t* down, const float* act, const std::uint32_t
       reinterpret_cast<const Block*>(down), act, ids, out, hidden, ff);
 }
 
+template <typename Block>
+void launch_expert_rows_typed(const std::uint8_t* weights, const float* x,
+                              const int* counts, const int* offsets,
+                              const int* assignments, float* out, int experts,
+                              int rows, int cols, int top_k, bool multiply_silu,
+                              cudaStream_t stream) {
+  moe_expert_rows_kernel<Block><<<experts * rows, kThreads, 0, stream>>>(
+      reinterpret_cast<const Block*>(weights), x, counts, offsets, assignments, out,
+      rows, cols, top_k, multiply_silu);
+}
+
+void launch_expert_rows(GgufType type, const std::uint8_t* weights, const float* x,
+                        const int* counts, const int* offsets, const int* assignments,
+                        float* out, int experts, int rows, int cols, int top_k,
+                        bool multiply_silu, cudaStream_t stream) {
+  switch (type) {
+    case GgufType::Q4_0: launch_expert_rows_typed<BlockQ4_0>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::Q4_1: launch_expert_rows_typed<BlockQ4_1>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::Q5_0: launch_expert_rows_typed<BlockQ5_0>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::Q5_1: launch_expert_rows_typed<BlockQ5_1>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::Q8_0: launch_expert_rows_typed<BlockQ8_0>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::IQ4_NL: launch_expert_rows_typed<BlockIQ4Nl>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::Q4_K: launch_expert_rows_typed<BlockQ4K>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::Q5_K: launch_expert_rows_typed<BlockQ5K>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::Q6_K: launch_expert_rows_typed<BlockQ6K>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::IQ2_XXS: launch_expert_rows_typed<BlockIQ2Xxs>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::IQ2_XS: launch_expert_rows_typed<BlockIQ2Xs>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::IQ2_S: launch_expert_rows_typed<BlockIQ2S>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::IQ3_S: launch_expert_rows_typed<BlockIQ3S>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::IQ4_XS: launch_expert_rows_typed<BlockIQ4Xs>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::BF16: launch_expert_rows_typed<BlockBF16>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    case GgufType::F32: launch_expert_rows_typed<BlockF32>(weights, x, counts, offsets, assignments, out, experts, rows, cols, top_k, multiply_silu, stream); return;
+    default:
+      throw std::invalid_argument("cuda backend: unsupported MoE expert type " +
+                                  std::string(to_string(type)));
+  }
+}
+
+template <typename Block>
+void launch_expert_down_typed(const std::uint8_t* weights, const float* act,
+                              const int* counts, const int* offsets,
+                              const int* assignments, float* out, int experts,
+                              int rows, int cols, cudaStream_t stream) {
+  moe_expert_down_kernel<Block><<<experts * rows, kThreads, 0, stream>>>(
+      reinterpret_cast<const Block*>(weights), act, counts, offsets, assignments, out,
+      rows, cols);
+}
+
+void launch_expert_down(GgufType type, const std::uint8_t* weights, const float* act,
+                        const int* counts, const int* offsets, const int* assignments,
+                        float* out, int experts, int rows, int cols,
+                        cudaStream_t stream) {
+  switch (type) {
+    case GgufType::Q4_0: launch_expert_down_typed<BlockQ4_0>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::Q4_1: launch_expert_down_typed<BlockQ4_1>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::Q5_0: launch_expert_down_typed<BlockQ5_0>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::Q5_1: launch_expert_down_typed<BlockQ5_1>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::Q8_0: launch_expert_down_typed<BlockQ8_0>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::IQ4_NL: launch_expert_down_typed<BlockIQ4Nl>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::Q4_K: launch_expert_down_typed<BlockQ4K>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::Q5_K: launch_expert_down_typed<BlockQ5K>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::Q6_K: launch_expert_down_typed<BlockQ6K>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::IQ2_XXS: launch_expert_down_typed<BlockIQ2Xxs>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::IQ2_XS: launch_expert_down_typed<BlockIQ2Xs>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::IQ2_S: launch_expert_down_typed<BlockIQ2S>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::IQ3_S: launch_expert_down_typed<BlockIQ3S>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::IQ4_XS: launch_expert_down_typed<BlockIQ4Xs>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::BF16: launch_expert_down_typed<BlockBF16>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    case GgufType::F32: launch_expert_down_typed<BlockF32>(weights, act, counts, offsets, assignments, out, experts, rows, cols, stream); return;
+    default:
+      throw std::invalid_argument("cuda backend: unsupported MoE down type " +
+                                  std::string(to_string(type)));
+  }
+}
+
 // Dispatches the routed-expert batch (or one dense expert when ids is null).
 // Every matrix is dispatched on its own quant type: Ora mixes types across
 // the gate/up/down stacks.
@@ -893,6 +1118,10 @@ class CudaLayerOps final : public LayerOps {
     float* expert_scales = nullptr;
     float* expert_gate = nullptr;
     float* expert_down = nullptr;
+    int* expert_counts = nullptr;
+    int* expert_offsets = nullptr;
+    int* expert_cursor = nullptr;
+    int* assignments = nullptr;
     float* moe_out = nullptr;
     float* shared_gate = nullptr;
     float* shared_out = nullptr;
@@ -1103,6 +1332,7 @@ void CudaLayerOps::ensure_batch(std::uint32_t tokens) {
       indexer_q, plan_.indexer_dim, q_dim, router, plan_.top_k, plan_.top_k,
       expert_gate, expert_down, hidden, plan_.shared_ff, hidden, 1, ple_emb,
       hc_dim, hc_dim, hidden, hc_dim, hc_dim,
+      router, router, router, plan_.top_k,
   };
   std::uint64_t per_token = 0;
   for (const std::uint64_t count : counts) per_token += count;
@@ -1150,6 +1380,10 @@ void CudaLayerOps::ensure_batch(std::uint32_t tokens) {
   batch_.ple_value = carve(hidden);
   batch_.ple_gated = carve(hc_dim);
   batch_.ple_conv = carve(hc_dim);
+  batch_.expert_counts = reinterpret_cast<int*>(carve(router));
+  batch_.expert_offsets = reinterpret_cast<int*>(carve(router));
+  batch_.expert_cursor = reinterpret_cast<int*>(carve(router));
+  batch_.assignments = reinterpret_cast<int*>(carve(plan_.top_k));
   if (offset != per_token)
     throw std::runtime_error("cuda backend: batch size table does not match the carve list");
   batch_.capacity = tokens;
@@ -2013,19 +2247,34 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
         batch_.expert_scales + static_cast<std::int64_t>(t) * top_k);
   }
 
-  const std::uint64_t expert_gate = static_cast<std::uint64_t>(top_k) * plan_.expert_ff;
-  const std::uint64_t expert_down = static_cast<std::uint64_t>(top_k) * hidden;
-  for (std::uint32_t t = 0; t < count; ++t) {
-    const std::int64_t at = t;
-    launch_moe_stack(
-        layer.moe.gate_exps.tensor->quant_type, layer.moe.up_exps.tensor->quant_type,
-        layer.moe.down_exps.tensor->quant_type, device_weight(layer.moe.gate_exps.tensor),
-        device_weight(layer.moe.up_exps.tensor), device_weight(layer.moe.down_exps.tensor),
-        batch_.mixed + at * hidden, batch_.expert_ids + at * top_k,
-        batch_.expert_gate + at * expert_gate, batch_.expert_down + at * expert_down,
-        static_cast<int>(plan_.expert_ff), static_cast<int>(hidden),
-        static_cast<int>(top_k), stream_);
-  }
+  const int assignments = static_cast<int>(count * top_k);
+  const int experts = static_cast<int>(plan_.n_experts);
+  CUDA_CHECK(cudaMemsetAsync(batch_.expert_counts, 0, experts * sizeof(int), stream_));
+  moe_count_assignments_kernel<<<(assignments + kThreads - 1) / kThreads, kThreads, 0,
+                                 stream_>>>(batch_.expert_ids, assignments,
+                                            batch_.expert_counts);
+  moe_prefix_sum_kernel<<<1, 1, 0, stream_>>>(batch_.expert_counts,
+                                              batch_.expert_offsets,
+                                              batch_.expert_cursor, experts);
+  moe_scatter_assignments_kernel<<<(assignments + kThreads - 1) / kThreads, kThreads, 0,
+                                   stream_>>>(batch_.expert_ids, batch_.expert_offsets,
+                                              batch_.expert_cursor, batch_.assignments,
+                                              assignments);
+  launch_expert_rows(layer.moe.gate_exps.tensor->quant_type,
+                     device_weight(layer.moe.gate_exps.tensor), batch_.mixed,
+                     batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
+                     batch_.expert_gate, experts, static_cast<int>(plan_.expert_ff),
+                     static_cast<int>(hidden), static_cast<int>(top_k), false, stream_);
+  launch_expert_rows(layer.moe.up_exps.tensor->quant_type,
+                     device_weight(layer.moe.up_exps.tensor), batch_.mixed,
+                     batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
+                     batch_.expert_gate, experts, static_cast<int>(plan_.expert_ff),
+                     static_cast<int>(hidden), static_cast<int>(top_k), true, stream_);
+  launch_expert_down(layer.moe.down_exps.tensor->quant_type,
+                     device_weight(layer.moe.down_exps.tensor), batch_.expert_gate,
+                     batch_.expert_counts, batch_.expert_offsets, batch_.assignments,
+                     batch_.expert_down, experts, static_cast<int>(hidden),
+                     static_cast<int>(plan_.expert_ff), stream_);
 
   // Shared expert: one dense slot for every token, so it runs as matmuls.
   matmul(layer.moe.gate_shared, batch_.mixed, batch_.shared_gate, count);
