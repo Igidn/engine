@@ -122,11 +122,12 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
   for (int i = threadIdx.x; i < count; i += blockDim.x) scores[i] /= total;
   __syncthreads();
 
-  // Each warp accumulates its slice of the attended tokens for every d, then
-  // the warps' partials are summed per d.
+  // Each warp accumulates its slice of the attended tokens for every d (lanes
+  // cover d strided by 32, so every warp covers all of head_dim), then the
+  // warps' partials are summed per d.
   const int begin = static_cast<int>(static_cast<std::int64_t>(warp) * count / kWarps);
   const int end = static_cast<int>(static_cast<std::int64_t>(warp + 1) * count / kWarps);
-  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+  for (int d = lane; d < head_dim; d += 32) {
     float acc = 0.0f;
     for (int i = begin; i < end; ++i)
       acc += scores[i] * Codec::element(

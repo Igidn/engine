@@ -652,6 +652,7 @@ __global__ void moe_router_batch_kernel(const float* logits, int n_experts, int 
     __syncthreads();
   }
   const float peak = reduction[0];
+  __syncthreads();
 
   float total = 0.0f;
   for (int e = threadIdx.x; e < n_experts; e += blockDim.x) total += expf(row[e] - peak);
