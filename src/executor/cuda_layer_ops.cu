@@ -1311,8 +1311,8 @@ void CudaLayerOps::allocate_scratch() {
       kIndexerBlockTokens;
   CUDA_CHECK(cudaMalloc(
       reinterpret_cast<void**>(&attn_scratch_),
-      2 * static_cast<std::uint64_t>(plan_.kv_heads) * attended_max *
-          plan_.head_dim * sizeof(float)));
+      paged_sparse_attn_scratch_floats(plan_.q_heads, plan_.kv_heads, plan_.head_dim) *
+          sizeof(float)));
 }
 
 void CudaLayerOps::ensure_residual(std::uint32_t tokens) {

@@ -19,6 +19,27 @@
 
 namespace engine {
 
+// Attention split geometry (sparse_attention_paged.cu): the attended tokens of
+// one query head are spread over up to kAttnSplitGroups blocks, and each block
+// runs kAttnSubGroups independent token sub-groups.
+inline constexpr int kAttnSplitGroups = 16;
+inline constexpr int kAttnSubGroups = 2;
+
+// Floats of scratch paged_sparse_attn needs: decoded K and V of the attended
+// tokens (2 * kv_heads * max attended * head_dim) followed by the split
+// attention partials (accumulator, max and sum per (head, group, sub-group)).
+inline std::uint64_t paged_sparse_attn_scratch_floats(std::uint32_t q_heads,
+                                                     std::uint32_t kv_heads,
+                                                     std::uint32_t head_dim) {
+  const std::uint64_t attended =
+      static_cast<std::uint64_t>(kTopIndexerBlocks) * kIndexerBlockTokens +
+      kIndexerBlockTokens;
+  const std::uint64_t parts =
+      static_cast<std::uint64_t>(kAttnSplitGroups) * kAttnSubGroups;
+  return 2 * kv_heads * attended * head_dim + q_heads * parts * head_dim +
+         2 * q_heads * parts;
+}
+
 // Host reference: resolves every token through the block table, dequantizes
 // its row and runs the contiguous attention math on the resolved KV. Throws
 // std::invalid_argument on an unusable layout and std::out_of_range when the

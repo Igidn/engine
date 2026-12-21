@@ -292,6 +292,15 @@ if(BUILD_TESTING)
         target_link_libraries(quant_matmul_test PRIVATE engine_kernels CUDA::cudart)
         add_test(NAME quant_matmul_test COMMAND quant_matmul_test)
         set_tests_properties(quant_matmul_test PROPERTIES LABELS gpu)
+
+        add_executable(sparse_attention_paged_device_test
+            tests/kernels/test_sparse_attention_paged_device.cu)
+        target_link_libraries(sparse_attention_paged_device_test
+            PRIVATE engine_kernels engine_kv CUDA::cudart)
+        add_test(NAME sparse_attention_paged_device_test
+            COMMAND sparse_attention_paged_device_test)
+        set_tests_properties(sparse_attention_paged_device_test
+            PROPERTIES LABELS gpu)
     endif()
 
     add_executable(quant_types_test tests/kernels/test_quant_types.cpp)
