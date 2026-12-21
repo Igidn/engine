@@ -627,6 +627,82 @@ __global__ void moe_router_kernel(const float* logits, int n_experts, int top_k,
   for (int slot = 0; slot < top_k; ++slot) scales[slot] /= selected;
 }
 
+// Same routing, one block per token: every thread scans its experts, the
+// block reduces (max, then lowest index on ties) and the winners are masked
+// out of the shared copy between slots.
+__global__ void moe_router_batch_kernel(const float* logits, int n_experts, int top_k,
+                                        std::uint32_t* ids, float* scales) {
+  const int t = blockIdx.x;
+  const float* row = logits + static_cast<std::int64_t>(t) * n_experts;
+  extern __shared__ float scratch[];
+  __shared__ float reduction[kThreads];
+  __shared__ float values[kThreads];
+  __shared__ int indices[kThreads];
+  __shared__ float peak_shared;
+
+  float local = -CUDART_INF_F;
+  for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
+    scratch[e] = row[e];
+    local = fmaxf(local, row[e]);
+  }
+  reduction[threadIdx.x] = local;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (threadIdx.x < stride) reduction[threadIdx.x] = fmaxf(reduction[threadIdx.x], reduction[threadIdx.x + stride]);
+    __syncthreads();
+  }
+  const float peak = reduction[0];
+
+  float total = 0.0f;
+  for (int e = threadIdx.x; e < n_experts; e += blockDim.x) total += expf(row[e] - peak);
+  reduction[threadIdx.x] = total;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (threadIdx.x < stride) reduction[threadIdx.x] += reduction[threadIdx.x + stride];
+    __syncthreads();
+  }
+  const float normalizer = reduction[0];
+
+  for (int slot = 0; slot < top_k; ++slot) {
+    float best_value = -CUDART_INF_F;
+    int best_index = n_experts;
+    for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
+      if (scratch[e] > best_value) {
+        best_value = scratch[e];
+        best_index = e;
+      }
+    }
+    values[threadIdx.x] = best_value;
+    indices[threadIdx.x] = best_index;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+      if (threadIdx.x < stride) {
+        const float other_value = values[threadIdx.x + stride];
+        const int other_index = indices[threadIdx.x + stride];
+        if (other_value > values[threadIdx.x] ||
+            (other_value == values[threadIdx.x] && other_index < indices[threadIdx.x])) {
+          values[threadIdx.x] = other_value;
+          indices[threadIdx.x] = other_index;
+        }
+      }
+      __syncthreads();
+    }
+    const int best = indices[0];
+    if (threadIdx.x == 0) {
+      ids[t * top_k + slot] = static_cast<std::uint32_t>(best);
+      scales[t * top_k + slot] = expf(values[0] - peak) / normalizer;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) scratch[best] = -CUDART_INF_F;
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    float selected = 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) selected += scales[t * top_k + slot];
+    for (int slot = 0; slot < top_k; ++slot) scales[t * top_k + slot] /= selected;
+  }
+}
+
 // One quantized weight row dotted with x, reduced across the block. Same
 // arithmetic order as the GEMV kernel in quant_gemv.cu; the scratch lives in
 // the caller so several rows can run back to back in one block.
@@ -2239,13 +2315,9 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
   }
 
   matmul(layer.moe.router, batch_.mixed, batch_.router, count);
-  for (std::uint32_t t = 0; t < count; ++t) {
-    moe_router_kernel<<<1, 1, plan_.n_experts * sizeof(float), stream_>>>(
-        batch_.router + static_cast<std::int64_t>(t) * plan_.n_experts,
-        static_cast<int>(plan_.n_experts), static_cast<int>(top_k),
-        batch_.expert_ids + static_cast<std::int64_t>(t) * top_k,
-        batch_.expert_scales + static_cast<std::int64_t>(t) * top_k);
-  }
+  moe_router_batch_kernel<<<count, kThreads, plan_.n_experts * sizeof(float), stream_>>>(
+      batch_.router, static_cast<int>(plan_.n_experts), static_cast<int>(top_k),
+      batch_.expert_ids, batch_.expert_scales);
 
   const int assignments = static_cast<int>(count * top_k);
   const int experts = static_cast<int>(plan_.n_experts);
