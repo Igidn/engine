@@ -16,7 +16,7 @@
 namespace engine {
 namespace {
 
-constexpr int kThreads = 512;
+constexpr int kThreads = 256;
 constexpr int kMaxAttended =
     static_cast<int>(kTopIndexerBlocks * kIndexerBlockTokens + kIndexerBlockTokens);
 
