@@ -83,7 +83,10 @@ __global__ void paged_sparse_attn_kernel(const float* q, const BlockTableEntry* 
                    i % static_cast<int>(kIndexerBlockTokens);
   }
   __syncthreads();
-  if (count == 0) return;
+  if (count == 0) {
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) out[head * head_dim + d] = 0.0f;
+    return;
+  }
 
   const auto kv_row_ptr = [&](int token) -> const float* {
     const BlockTableEntry entry = table[token / static_cast<int>(kPhysicalBlockTokens)];

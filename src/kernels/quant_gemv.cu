@@ -1,8 +1,10 @@
 // Quantized GEMV: y = W x with dequantization fused into the inner loop.
 //
 // sm70 (Volta): plain FP32 accumulation with fp16 tensor-core input would
-// need the mma path; this kernel is the correctness-first scalar version,
-// one thread block per output row, warp-reduced.
+// need the mma path; this kernel is the correctness-first scalar version.
+// Each block covers several output rows: the threads per row scale with the
+// row length (~8 elements per thread), so short rows do not pay a full-block
+// tree reduction per row and long rows keep full-width coalescing.
 
 #include <cuda_runtime.h>
 
@@ -16,30 +18,46 @@ namespace {
 
 constexpr int kThreads = 256;
 
-template <typename Block>
+template <typename Block, int kThreadsPerRow>
 __global__ void matvec_kernel(const Block* weights, const float* x, float* y,
                              int rows, int cols) {
-  const int row = blockIdx.x;
-  if (row >= rows) return;
-
+  constexpr int kRowsPerBlock = kThreads / kThreadsPerRow;
   constexpr int kElements = static_cast<int>(BlockTraits<Block>::kElements);
+  const int row_index = blockIdx.x * kRowsPerBlock + threadIdx.x / kThreadsPerRow;
+  const bool active = row_index < rows;
+  // Out-of-range groups of the tail block keep participating in the block-wide
+  // barriers but compute (and write) a harmless duplicate of the last row.
+  const int row = active ? row_index : rows - 1;
+  const int lane = threadIdx.x % kThreadsPerRow;
+
   const int blocks_per_row = cols / kElements;
-  const Block* row_weights =
-      weights + static_cast<std::size_t>(row) * static_cast<std::size_t>(blocks_per_row);
+  const Block* row_weights = weights + static_cast<std::size_t>(row) * blocks_per_row;
 
   float sum = 0.0f;
-  for (int element = threadIdx.x; element < cols; element += blockDim.x) {
+  for (int element = lane; element < cols; element += kThreadsPerRow)
     sum += x[element] * block_element(row_weights[element / kElements], element % kElements);
-  }
 
-  __shared__ float scratch[kThreads];
-  scratch[threadIdx.x] = sum;
-  __syncthreads();
-  for (int stride = kThreads / 2; stride > 0; stride /= 2) {
-    if (threadIdx.x < stride) scratch[threadIdx.x] += scratch[threadIdx.x + stride];
+  if constexpr (kThreadsPerRow <= 32) {
+    for (int offset = kThreadsPerRow / 2; offset > 0; offset /= 2)
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    if (lane == 0 && active) y[row_index] = sum;
+  } else {
+    __shared__ float scratch[kThreads];
+    scratch[threadIdx.x] = sum;
     __syncthreads();
+    for (int stride = kThreadsPerRow / 2; stride > 0; stride /= 2) {
+      if (lane < stride) scratch[threadIdx.x] += scratch[threadIdx.x + stride];
+      __syncthreads();
+    }
+    if (lane == 0 && active) y[row_index] = scratch[threadIdx.x];
   }
-  if (threadIdx.x == 0) y[row] = scratch[0];
+}
+
+// ~8 elements per thread, rounded to warp granularity, capped at one block.
+inline int threads_per_row(std::uint64_t cols) {
+  int tpr = 32;
+  while (tpr < kThreads && cols > static_cast<std::uint64_t>(tpr) * 8) tpr *= 2;
+  return tpr;
 }
 
 template <typename Block>
@@ -53,9 +71,27 @@ void launch_gemv(const std::uint8_t* weights, const float* x, float* y,
   if (rows == 0) return;
   if (rows > 0x7fffffffULL || cols > 0x7fffffffULL)
     throw std::invalid_argument("launch_matvec: dimensions exceed int range");
-  matvec_kernel<Block><<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(
-      reinterpret_cast<const Block*>(weights), x, y,
-      static_cast<int>(rows), static_cast<int>(cols));
+
+  const auto* blocks = reinterpret_cast<const Block*>(weights);
+  const auto r = static_cast<int>(rows);
+  const auto c = static_cast<int>(cols);
+  switch (threads_per_row(cols)) {
+    case 32:
+      matvec_kernel<Block, 32><<<(r + kThreads / 32 - 1) / (kThreads / 32), kThreads, 0, stream>>>(
+          blocks, x, y, r, c);
+      return;
+    case 64:
+      matvec_kernel<Block, 64><<<(r + kThreads / 64 - 1) / (kThreads / 64), kThreads, 0, stream>>>(
+          blocks, x, y, r, c);
+      return;
+    case 128:
+      matvec_kernel<Block, 128><<<(r + kThreads / 128 - 1) / (kThreads / 128), kThreads, 0, stream>>>(
+          blocks, x, y, r, c);
+      return;
+    default:
+      matvec_kernel<Block, 256><<<r, kThreads, 0, stream>>>(blocks, x, y, r, c);
+      return;
+  }
 }
 
 }  // namespace

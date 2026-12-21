@@ -179,9 +179,20 @@ static_assert(sizeof(BlockF32) == 4);
 inline constexpr std::int8_t kIq4NlValues[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
-// Indexed as a switch, not through the array above, so device code never
-// odr-uses host storage.
-ENGINE_HD constexpr std::int8_t iq4nl_value(int index) {
+#if defined(__CUDACC__)
+// Device copy in global memory: the nibble index is different in every lane,
+// and a divergent __constant__ lookup serializes per distinct address while
+// a global lookup coalesces into one sector. Not const so nvcc keeps it in
+// global memory instead of the constant bank.
+__device__ std::int8_t kIq4NlValuesDevice[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+#endif
+
+// Host reference on the array above; device code reads the global table.
+ENGINE_HD inline std::int8_t iq4nl_value(int index) {
+#if defined(__CUDA_ARCH__)
+  return kIq4NlValuesDevice[index];
+#else
   switch (index) {
     case 0: return -127;
     case 1: return -104;
@@ -201,6 +212,7 @@ ENGINE_HD constexpr std::int8_t iq4nl_value(int index) {
     case 15: return 113;
   }
   return 0;
+#endif
 }
 
 template <typename Block>

@@ -419,12 +419,11 @@ void Engine::Impl::release_retired_sequences() {
   for (const SeqId id : retired) {
     if (blocks) blocks->free_seq(id);
   }
-  for (const GdnStateHandle handle : handles) {
-    if (!handle.valid()) continue;
+  for (std::size_t i = 0; i < retired.size(); ++i) {
     if (layer_ops) {
-      layer_ops->release_gdn_state(handle);
-    } else if (state_pool) {
-      state_pool->free(handle);
+      layer_ops->release_sequence_state(retired[i], handles[i]);
+    } else if (state_pool && handles[i].valid()) {
+      state_pool->free(handles[i]);
     }
   }
 }

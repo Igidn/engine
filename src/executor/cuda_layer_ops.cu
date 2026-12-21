@@ -57,24 +57,23 @@ __global__ void rmsnorm_kernel(float* out, const float* x, const float* weight,
   for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * scale * weight[i];
 }
 
-// One RMS norm per hyper-connection stream; gamma is [n_embd, hc] flat.
+// One RMS norm per hyper-connection stream; gamma is [n_embd, hc] flat. One
+// warp per stream: the streams reduce in parallel with shuffle-only
+// reductions, no block barriers.
 __global__ void grouped_rmsnorm_kernel(float* out, const float* x, const float* gamma,
                                        int n, int hc, float epsilon) {
-  __shared__ float reduction[kThreads];
-  for (int stream = 0; stream < hc; ++stream) {
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  for (int stream = warp; stream < hc; stream += blockDim.x / 32) {
     const float* xs = x + static_cast<std::int64_t>(stream) * n;
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += xs[i] * xs[i];
-    reduction[threadIdx.x] = sum;
-    __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
-      if (threadIdx.x < stride) reduction[threadIdx.x] += reduction[threadIdx.x + stride];
-      __syncthreads();
-    }
-    const float scale = rsqrtf(reduction[0] / static_cast<float>(n) + epsilon);
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
+    for (int i = lane; i < n; i += 32) sum += xs[i] * xs[i];
+    for (int offset = 16; offset > 0; offset /= 2)
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+    const float scale = rsqrtf(sum / static_cast<float>(n) + epsilon);
+    for (int i = lane; i < n; i += 32)
       out[static_cast<std::int64_t>(stream) * n + i] = xs[i] * scale * gamma[stream * n + i];
-    __syncthreads();
   }
 }
 
@@ -322,6 +321,28 @@ __global__ void ple_gate_kernel(float* gated, const float* key, const float* que
     const int stream = index / n;
     gated[index] = value[index % n] * gates[stream];
   }
+}
+
+// Dilated causal convolution of the PLE stream over a per-sequence device
+// history. Each thread owns one channel, so the history shift needs no
+// cross-thread coordination.
+__global__ void ple_conv_kernel(float* out, const float* input, float* history,
+                                const BlockBF16* weights, int channels, int taps,
+                                int ngram) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= channels) return;
+  const int history_len = (taps - 1) * ngram;
+  float acc = 0.0f;
+  for (int tap = 0; tap < taps; ++tap) {
+    const float weight = block_element(weights[c * taps + tap], 0);
+    const int step = (taps - 1 - tap) * ngram;
+    const float value = step == 0 ? input[c] : history[(history_len - step) * channels + c];
+    acc += weight * value;
+  }
+  for (int j = 0; j + 1 < history_len; ++j)
+    history[j * channels + c] = history[(j + 1) * channels + c];
+  if (history_len > 0) history[(history_len - 1) * channels + c] = input[c];
+  out[c] = acc;
 }
 
 // Softmax routing, top-k selection, weights renormalized over the selection.
@@ -626,6 +647,7 @@ class CudaLayerOps final : public LayerOps {
     if (residual_ != nullptr) cudaFree(residual_);
     if (scores_ != nullptr) cudaFree(scores_);
     if (block_table_device_ != nullptr) cudaFree(block_table_device_);
+    for (const auto& [seq, history] : ple_history_device_) cudaFree(history);
     for (std::uint8_t* allocation : weight_allocations_) cudaFree(allocation);
   }
 
@@ -636,9 +658,7 @@ class CudaLayerOps final : public LayerOps {
   std::vector<IndexerSelection> qsa_layer(LayerContext& ctx) override;
   void moe(LayerContext& ctx) override;
   void lm_head(Sequence& seq, TokenId last_token, std::vector<float>& logits) override;
-  void release_gdn_state(GdnStateHandle handle) override {
-    if (handle.valid()) state_pool_.free(handle);
-  }
+  void release_sequence_state(SeqId seq, GdnStateHandle handle) override;
 
  private:
   void upload_weights(std::span<const TensorView> tensors);
@@ -710,8 +730,7 @@ class CudaLayerOps final : public LayerOps {
   float* ple_gated_ = nullptr;   // hc_dim
   float* ple_conv_ = nullptr;    // hc_dim
   std::vector<float> ple_emb_host_;
-  std::vector<float> ple_conv_host_;
-  std::map<SeqId, std::vector<float>> ple_history_;
+  std::map<SeqId, float*> ple_history_device_;  // PLE conv history per sequence
   std::map<SeqId, std::vector<TokenId>> ple_recent_;
   float* scores_ = nullptr;      // indexer/bookkeeping scratch
   std::uint32_t scores_capacity_ = 0;
@@ -852,7 +871,6 @@ void CudaLayerOps::allocate_scratch() {
     throw std::runtime_error("cuda backend: scratch size table does not match the carve list");
 
   ple_emb_host_.assign(static_cast<std::size_t>(plan_.ple_head_dim) * plan_.ple_heads, 0.0f);
-  ple_conv_host_.assign(hc_dim, 0.0f);
   ensure_residual(1);
 }
 
@@ -1012,39 +1030,24 @@ void CudaLayerOps::ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple,
   grouped_rmsnorm_kernel<<<1, kThreads, 0, stream_>>>(
       ple_conv_, ple_gated_, reinterpret_cast<const float*>(device_weight(ple.norm_conv.tensor)),
       static_cast<int>(plan_.hidden_dim), static_cast<int>(plan_.hc), plan_.rms_epsilon);
-  CUDA_CHECK(cudaMemcpy(ple_conv_host_.data(), ple_conv_, plan_.hc_dim * sizeof(float),
-                        cudaMemcpyDeviceToHost));
 
-  // Dilated causal convolution over the hc-wide stream: the history lives on
-  // the host, one token per shift.
+  // Dilated causal convolution over the hc-wide stream; the history stays on
+  // the device, one token per shift.
   const std::size_t history_len =
       static_cast<std::size_t>(plan_.ple_conv_kernel - 1) * plan_.ple_ngram;
-  std::vector<float>& history = ple_history_[seq];
-  if (history.size() != history_len * plan_.hc_dim)
-    history.assign(history_len * plan_.hc_dim, 0.0f);
-
-  const auto* weights = reinterpret_cast<const BlockBF16*>(ple.conv.tensor->data);
-  const std::int64_t taps = plan_.ple_conv_kernel;
-  std::vector<float> conv_out(plan_.hc_dim, 0.0f);
-  for (std::uint32_t c = 0; c < plan_.hc_dim; ++c) {
-    float acc = 0.0f;
-    for (std::int64_t tap = 0; tap < taps; ++tap) {
-      const float weight = block_element(weights[c * taps + tap], 0);
-      const std::int64_t step = (taps - 1 - tap) * plan_.ple_ngram;
-      const float input = step == 0
-                              ? ple_conv_host_[c]
-                              : history[static_cast<std::size_t>(history_len - step) *
-                                            plan_.hc_dim + c];
-      acc += weight * input;
-    }
-    conv_out[c] = acc;
+  float*& history = ple_history_device_[seq];
+  if (history == nullptr) {
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&history),
+                          history_len * plan_.hc_dim * sizeof(float)));
+    CUDA_CHECK(cudaMemsetAsync(history, 0, history_len * plan_.hc_dim * sizeof(float),
+                              stream_));
   }
-  std::memmove(history.data(), history.data() + plan_.hc_dim,
-               (history_len - 1) * plan_.hc_dim * sizeof(float));
-  std::memcpy(history.data() + (history_len - 1) * plan_.hc_dim,
-              ple_conv_host_.data(), plan_.hc_dim * sizeof(float));
-  CUDA_CHECK(cudaMemcpyAsync(ple_conv_, conv_out.data(), plan_.hc_dim * sizeof(float),
-                             cudaMemcpyHostToDevice, stream_));
+  ple_conv_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads, kThreads,
+                    0, stream_>>>(
+      ple_conv_, ple_conv_,
+      history, reinterpret_cast<const BlockBF16*>(device_weight(ple.conv.tensor)),
+      static_cast<int>(plan_.hc_dim), static_cast<int>(plan_.ple_conv_kernel),
+      static_cast<int>(plan_.ple_ngram));
   // the reference applies silu to the convolution output before the residual add
   silu_scale_kernel<<<(static_cast<int>(plan_.hc_dim) + kThreads - 1) / kThreads,
                       kThreads, 0, stream_>>>(ple_conv_, ple_conv_, 1.0f,
@@ -1324,6 +1327,15 @@ void CudaLayerOps::lm_head(Sequence& seq, TokenId last_token,
   logits.resize(plan_.vocab_size);
   CUDA_CHECK(cudaMemcpy(logits.data(), logits_, plan_.vocab_size * sizeof(float),
                         cudaMemcpyDeviceToHost));
+}
+
+void CudaLayerOps::release_sequence_state(SeqId seq, GdnStateHandle handle) {
+  if (handle.valid()) state_pool_.free(handle);
+  if (const auto it = ple_history_device_.find(seq); it != ple_history_device_.end()) {
+    cudaFree(it->second);
+    ple_history_device_.erase(it);
+  }
+  ple_recent_.erase(seq);
 }
 
 std::unique_ptr<LayerOps> make_cuda_layer_ops(const LoadedModel& model,

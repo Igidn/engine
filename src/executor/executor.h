@@ -71,10 +71,13 @@ class LayerOps {
                        std::vector<float>& logits) = 0;
   // Optional n-gram epilogue, called once at the configured n-gram layer.
   virtual void ngram_epilogue(LayerContext& ctx) { (void)ctx; }
-  // Returns per-sequence GDN state to the pool that allocated it when the
-  // scheduler retires a sequence. The handle comes from Sequence::gdn_handle
-  // and must be released exactly once.
-  virtual void release_gdn_state(GdnStateHandle handle) { (void)handle; }
+  // Returns per-sequence state (GDN handle, per-sequence caches) to its
+  // owners when the scheduler retires a sequence. The handle comes from
+  // Sequence::gdn_handle and must be released exactly once.
+  virtual void release_sequence_state(SeqId seq, GdnStateHandle handle) {
+    (void)seq;
+    (void)handle;
+  }
 };
 
 struct ExecutorOptions {

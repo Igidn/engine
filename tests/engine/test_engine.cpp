@@ -199,7 +199,7 @@ public:
         logits.assign(8, 0.0f);
         logits[static_cast<std::size_t>(last) % logits.size()] = 1.0f;
     }
-    void release_gdn_state(engine::GdnStateHandle handle) override {
+    void release_sequence_state(engine::SeqId, engine::GdnStateHandle handle) override {
         if (handle.valid() && pool_.free(handle)) ++released_;
     }
 
