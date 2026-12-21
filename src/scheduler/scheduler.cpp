@@ -131,16 +131,20 @@ void Scheduler::on_step_done(const EngineStepOutput& output) {
 
     const TokenId next = argmax(result->next_token_logits);
     if (next == kInvalidTokenId) continue;
-    if (config_.eos_token != kInvalidTokenId && next == config_.eos_token) {
-      finish_request(state);
-      continue;
-    }
     state.history.push_back(next);
     state.generated.push_back(next);
-    if (state.max_tokens != 0 && state.generated.size() >= state.max_tokens)
+    // The end-of-generation token is part of the stream (llama.cpp emits it
+    // too, with empty text) and then finishes the sequence.
+    if (is_eog(next) ||
+        (state.max_tokens != 0 && state.generated.size() >= state.max_tokens))
       finish_request(state);
   }
   last_step_.clear();
+}
+
+bool Scheduler::is_eog(TokenId token) const {
+  return std::find(config_.eog_tokens.begin(), config_.eog_tokens.end(), token) !=
+         config_.eog_tokens.end();
 }
 
 void Scheduler::finish_request(RequestState& state) {

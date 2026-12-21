@@ -238,11 +238,11 @@ void test_eos_stops_generation() {
     CHECK(engine.tokenizer().eos_token() == 7);
 
     // ToyLayerOps emits `last % 8`, so a prompt ending in 7 samples EOS next:
-    // the sequence finishes without emitting it.
+    // the token is emitted (llama.cpp keeps it in the stream) and finishes.
     const std::vector<engine::TokenId> eos_prompt{7};
     const engine::GenerationTrace stopped = engine.generate(eos_prompt, 10);
-    CHECK(stopped.tokens.empty());
-    CHECK(stopped.logits.empty());
+    CHECK((stopped.tokens == std::vector<engine::TokenId>{7}));
+    CHECK(stopped.logits.size() == 1);
 
     // A stream that never samples EOS still runs to the cap.
     const std::vector<engine::TokenId> plain_prompt{0};

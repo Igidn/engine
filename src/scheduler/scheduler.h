@@ -19,9 +19,9 @@ struct SchedulerConfig {
   std::uint64_t max_logical_tokens = 0;
   // Interleave running decodes before prefill chunks.
   bool decode_first = true;
-  // End-of-generation token: sampling it finishes the sequence without
-  // emitting it. kInvalidTokenId disables the stop.
-  TokenId eos_token = kInvalidTokenId;
+  // End-of-generation tokens: sampling one emits it and finishes the
+  // sequence. Empty disables the stop.
+  std::vector<TokenId> eog_tokens;
 };
 
 struct SchedulerRequest {
@@ -97,6 +97,7 @@ class Scheduler {
   };
 
   void finish_request(RequestState& state);
+  bool is_eog(TokenId token) const;
   static bool contains(const std::deque<SeqId>& queue, SeqId seq);
   static void remove(std::deque<SeqId>& queue, SeqId seq);
 

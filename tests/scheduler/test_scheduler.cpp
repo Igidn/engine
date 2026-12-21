@@ -208,10 +208,10 @@ void test_missing_output_and_argmax() {
     CHECK(engine::Scheduler::argmax(logits) == 1);  // ties go to the lowest index
 }
 
-void test_eos_stop() {
+void test_eog_stop() {
     engine::Scheduler scheduler({.chunked_prefill_tokens = 8,
                                  .max_running_seqs = 1,
-                                 .eos_token = 2});
+                                 .eog_tokens = {2, 6}});
     const engine::SeqId id = scheduler.submit({{1, 3, 4}, 10});
     scheduler.step();
     scheduler.on_step_done(output_for(id, 5));
@@ -219,23 +219,23 @@ void test_eos_stop() {
     CHECK(!scheduler.finished(id));
 
     scheduler.step();
-    scheduler.on_step_done(output_for(id, 2));  // EOS: finishes, not emitted
+    scheduler.on_step_done(output_for(id, 2));  // EOG: emitted, then finishes
     CHECK(scheduler.finished(id));
-    CHECK((scheduler.generated(id) == std::vector<engine::TokenId>{5}));
-    CHECK((scheduler.history(id) == std::vector<engine::TokenId>{1, 3, 4, 5}));
+    CHECK((scheduler.generated(id) == std::vector<engine::TokenId>{5, 2}));
+    CHECK((scheduler.history(id) == std::vector<engine::TokenId>{1, 3, 4, 5, 2}));
     CHECK(scheduler.running_count() == 0);
 
-    // EOS as the very first sampled token ends with an empty stream.
+    // Any configured EOG id stops the same way, even as the first sample.
     engine::Scheduler immediate({.chunked_prefill_tokens = 8,
                                  .max_running_seqs = 1,
-                                 .eos_token = 2});
+                                 .eog_tokens = {2, 6}});
     const engine::SeqId first = immediate.submit({{7, 8}, 4});
     immediate.step();
-    immediate.on_step_done(output_for(first, 2));
+    immediate.on_step_done(output_for(first, 6));
     CHECK(immediate.finished(first));
-    CHECK(immediate.generated(first).empty());
+    CHECK((immediate.generated(first) == std::vector<engine::TokenId>{6}));
 
-    // Without a configured EOS the same token is ordinary output.
+    // Without a configured EOG the same token is ordinary output.
     engine::Scheduler plain({.chunked_prefill_tokens = 8, .max_running_seqs = 1});
     const engine::SeqId other = plain.submit({{7, 8}, 4});
     plain.step();
@@ -285,7 +285,7 @@ int main() {
     test_snapshot_preemption();
     test_cancel();
     test_missing_output_and_argmax();
-    test_eos_stop();
+    test_eog_stop();
     test_release_tracking();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";

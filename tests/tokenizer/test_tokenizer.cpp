@@ -162,6 +162,26 @@ void test_template_engine_features() {
     CHECK(rendered == "3:[first]USER=hello[mid]ASSISTANT=hi[last]USER=again[quiet]");
 }
 
+void test_eog_tokens() {
+    {  // The EOS id is always an EOG token.
+        const engine::Tokenizer tokenizer = engine::Tokenizer::from_metadata(spm_metadata());
+        CHECK((tokenizer.eog_tokens() == std::vector<engine::TokenId>{2}));
+    }
+    {  // Named chat markers join it (Qwen's <|endoftext|> is not the EOS id).
+        auto meta = spm_metadata();
+        std::vector<engine::GgufValue> tokens;
+        for (const char* token : {"a", "<|endoftext|>", "<|im_end|>", "<|im_start|>"})
+            tokens.push_back(string_value(token));
+        meta["tokenizer.ggml.tokens"] = array_value(engine::GgufValueType::String, tokens);
+        meta["tokenizer.ggml.token_type"] = array_value(
+            engine::GgufValueType::Uint32,
+            {uint_value(1), uint_value(3), uint_value(3), uint_value(3)});
+        meta["tokenizer.ggml.eos_token_id"] = uint_value(2);
+        const engine::Tokenizer tokenizer = engine::Tokenizer::from_metadata(meta);
+        CHECK((tokenizer.eog_tokens() == std::vector<engine::TokenId>{1, 2}));
+    }
+}
+
 void test_fallback_template() {
     const engine::Tokenizer tokenizer = engine::Tokenizer::from_metadata(spm_metadata());
     const std::vector<engine::ChatMessage> messages{{"user", "hello"}};
@@ -176,6 +196,7 @@ int main() {
     test_bpe_merges();
     test_chat_template();
     test_template_engine_features();
+    test_eog_tokens();
     test_fallback_template();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";

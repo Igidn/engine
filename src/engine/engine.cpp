@@ -339,7 +339,7 @@ void Engine::Impl::initialize() {
   SchedulerConfig scheduler_config;
   scheduler_config.chunked_prefill_tokens = config.chunked_prefill_tokens;
   scheduler_config.max_logical_tokens = budget.total_logical_tokens;
-  if (tokenizer) scheduler_config.eos_token = tokenizer->eos_token();
+  if (tokenizer) scheduler_config.eog_tokens = tokenizer->eog_tokens();
   scheduler = std::make_unique<Scheduler>(scheduler_config);
   prefetcher = std::make_unique<Prefetcher>(*blocks);
 

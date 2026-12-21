@@ -42,6 +42,10 @@ class Tokenizer {
   std::size_t vocab_size() const { return id_to_token_.size(); }
   TokenId bos_token() const { return bos_token_; }
   TokenId eos_token() const { return eos_token_; }
+  // Every token that ends generation: the EOS id plus vocabulary entries
+  // named like the standard end-of-generation markers (<|endoftext|>,
+  // <|im_end|>, ...), sorted ascending. llama.cpp stops on all of them.
+  const std::vector<TokenId>& eog_tokens() const { return eog_tokens_; }
   TokenId unk_token() const { return unk_token_; }
   bool add_bos() const { return add_bos_; }
   std::string_view model_type() const { return model_type_; }
@@ -65,6 +69,7 @@ class Tokenizer {
   TokenId bos_token_ = kInvalidTokenId;
   TokenId eos_token_ = kInvalidTokenId;
   TokenId unk_token_ = kInvalidTokenId;
+  std::vector<TokenId> eog_tokens_;
   bool add_bos_ = false;
 };
 

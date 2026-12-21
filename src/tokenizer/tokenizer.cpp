@@ -810,6 +810,25 @@ Tokenizer Tokenizer::from_metadata(const std::map<std::string, GgufValue>& metad
     tokenizer.eos_token_ = static_cast<TokenId>(*eos);
   if (const auto unk = meta_u64(metadata, "tokenizer.ggml.unknown_token_id"))
     tokenizer.unk_token_ = static_cast<TokenId>(*unk);
+
+  // End-of-generation set, matching llama.cpp: the EOS id plus the common chat
+  // markers, which models (Qwen4 included) also sample to end a turn. Stopping
+  // on only the EOS id lets generation run on after <|endoftext|>.
+  {
+    static constexpr std::string_view kEogMarkers[] = {
+        "<|endoftext|>", "<|im_end|>", "<|end_of_text|>", "<|eot_id|>",
+        "<|eom_id|>",    "<end_of_turn>", "</s>",          "<eos>",
+        "<turn|>"};
+    std::set<TokenId> eog;
+    if (tokenizer.eos_token_ != kInvalidTokenId) eog.insert(tokenizer.eos_token_);
+    for (std::size_t id = 0; id < tokenizer.id_to_token_.size(); ++id) {
+      const std::string& token = tokenizer.id_to_token_[id];
+      for (const std::string_view marker : kEogMarkers) {
+        if (token == marker) eog.insert(static_cast<TokenId>(id));
+      }
+    }
+    tokenizer.eog_tokens_.assign(eog.begin(), eog.end());
+  }
   if (const GgufValue* add_bos = find_meta(metadata, "tokenizer.ggml.add_bos_token")) {
     if (const auto flag = add_bos->as_bool()) tokenizer.add_bos_ = *flag;
   }
