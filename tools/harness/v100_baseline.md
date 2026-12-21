@@ -226,47 +226,56 @@ sm70-applicable techniques and maps each to its engine target;
 `tools/harness/fork_vs_copy.md` turns the numbers into a fork-or-copy
 recommendation.
 
-## Round 12: split sparse attention, exact GEMV hoist
+## Round 12: parallel score pass, exact GEMV hoist
 
 The paged attention kernel ran one block per query head - 16 blocks on an
-80-SM GPU - and summed the value phase as one serial chain per head dimension
-over every attended token. It is now split over the attended tokens: up to 16
-blocks per head (`kAttnSplitGroups`), each keeping its own max, sum and value
-accumulator over its slice, and a combine kernel merges the slices with the
-flash-attention rescale `exp(max_g - max)` (online softmax). Two sub-groups per
-block halve the serial chain again, and the score pass reads K with `float4`
-loads. A new device test
+80-SM GPU - so its KV reads couldn't fill the machine. The score pass (one
+serial dot per attended token) now runs in up to 16 blocks per head
+(`kAttnSplitGroups`, `583a360`); the max/exp/sum/normalize and the value pass
+stay in one block per head, in the original order, so the output is
+bit-identical to the previous kernel. A new device test
 (`tests/kernels/test_sparse_attention_paged_device.cu`) checks the kernel
 against `paged_sparse_attn_reference` for both KV dtypes, `q_heads > kv_heads`,
 partial blocks, scattered selections and a production-shaped 8K/512-block case
 (max error 2e-9).
 
+A fully split version - one block per (head, token group) with the
+flash-attention `exp(max_g - max)` combine - was measured first: 2K prefill
+wall 155 -> 105 s (1.48x), TTFT 23.7 -> 18.9 s, TPOT 53 -> 47 ms. It changes the
+summation order, and that flipped the long-context golden entries
+(long-needle-8k 1/48, long-needle-32k 0/8) even though the kernel matches its
+reference to 1e-8. Both entries are knife-edge: the Round 11 build already
+carries KL 0.108 mean on the 8k entry. The exact version was kept instead.
+
 The GEMV and MoE-row loops now give each thread a fixed offset inside a quant
 block, so the block-header index math is loop-invariant while the visited
-elements and their accumulation order stay identical: the smoke output is
-byte-identical to the previous build.
+elements and their accumulation order stay identical (`26c6b5a`). fp16 block
+headers are widened with the hardware `cvt.f32.f16` in device code instead of
+bit manipulation (`583a360`) - exact by definition. The indexer pool kernel
+resolves its four member rows once per block instead of once per (dimension,
+member) (`88a1c42`).
 
-The box was heavily contended for most of this round - the same `ac0353c`
-binary took 287 s for the 2K prefill that took 58.9 s in Round 11 - so absolute
-wall times are not comparable across rounds; every number below is a
-back-to-back A/B on the same machine state.
+The box was heavily contended for much of this round - the same `ac0353c`
+binary took 287 s for the 2K prefill that took 58.9 s in Round 11 - so every
+number below is a back-to-back A/B on the same machine state.
 
 | workload | before | after |
 |---|---:|---:|
-| 2K prefill + 1 token, wall (s) | 155 (`ac0353c`) | 105 (`74d9f0d`) |
-| API 2K TTFT p50 (s) | 23.7 | 18.9 |
-| API 2K TPOT p50 (ms) | 53 | 47 (`74d9f0d`), 41 (`26c6b5a`) |
-| API 2K decode (tok/s) | 18.9 | 21.3, then 24.4 |
-| smoke suite, wall (s) | 76.2 (Round 11 box) | 63.9, then 57.2 |
+| 2K prefill + 1 token, wall (s) | 154.6 | 115.4 (1.34x) |
+| API 2K TTFT p50 (s) | 23.7 | 19.8 |
+| API 2K TPOT p50 (ms) | 53 | 38 |
+| API 2K decode (tok/s) | 18.9 | 26.1 |
+| smoke suite, wall (s) | 76.2 (Round 11 box) | 52.6-53.8 (1.4x) |
 
-Golden gate, q8_0 KV: smoke 56.52% top-1, KL 10.24 (median 0.0123), entry by
-entry identical to Round 11 at `74d9f0d` and byte-identical at `26c6b5a`.
-long-chat-recall 20/20 (KL 0.0057). long-needle-8k came out 1/48 (KL 24.2) on
-this box, which needs the control below before it can be attributed;
-long-needle-32k is still running.
+Golden gate, q8_0 KV, `--host-pool-bytes 2GiB`: smoke **56.52%** top-1 (0.565174),
+KL mean 10.29, median 0.0143 - the Round 11 values, byte-identical to the r15
+build. Long entries: long-needle-8k **48/48**, KL 0.108 (identical tokens and KL
+to the Round 11 binary), long-chat-recall **20/20**, long-needle-32k **8/8**,
+KL 0.358 (r15; the final build differs only by the exact indexer hoist).
 
 A chunked GEMV (thread owns a contiguous 32-element chunk, header decoded once
-per chunk, `int4` weight loads) was implemented and reverted (`34b57ce`): it
-reordered the sum and cost both speed (TPOT 64 ms) and one golden token
-(56.42%, below the 56.52% floor). The copy list's #6/#7 notes record this.
+per chunk, `int4` weight loads) was also implemented and reverted
+(`34b57ce`): it reordered the sum and cost both speed (TPOT 64 ms) and one
+golden token (56.42%, below the 56.52% floor). The copy list's #6/#7 notes
+record this; #7's vector loads need a gate change to be viable.
 
