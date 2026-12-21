@@ -63,13 +63,17 @@ inline std::vector<float> paged_sparse_attn_reference(
 // Device entry point (sparse_attention_paged.cu). `table` is the host block
 // table; `table_device` is a caller-owned staging buffer of at least table_len
 // entries (persistent across calls so the per-call allocation disappears).
-// gpu_pool/host_pool are device-visible bases.
+// gpu_pool/host_pool are device-visible bases. `scratch` holds the decoded K
+// and V of the attended tokens, 2 * kv_heads * kMaxAttendedTokens * head_dim
+// floats (kMaxAttendedTokens = kTopIndexerBlocks * kIndexerBlockTokens +
+// kIndexerBlockTokens): the query heads of one KV head share the decode.
 void paged_sparse_attn(const float* q, const BlockTableEntry* table,
                        BlockTableEntry* table_device, std::uint32_t table_len,
                        const IndexerSelection& selection, const std::uint8_t* gpu_pool,
                        const std::uint8_t* host_pool, std::uint64_t block_bytes,
                        std::uint32_t seq_len, std::uint32_t q_heads,
                        std::uint32_t kv_heads, std::uint32_t head_dim,
-                       const KvRowLayout& rows, float* out, void* stream);
+                       const KvRowLayout& rows, float* scratch, float* out,
+                       void* stream);
 
 }  // namespace engine

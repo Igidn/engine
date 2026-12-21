@@ -996,6 +996,7 @@ class CudaLayerOps final : public LayerOps {
     if (residual_ != nullptr) cudaFree(residual_);
     if (pooled_keys_ != nullptr) cudaFree(pooled_keys_);
     if (indexer_scores_ != nullptr) cudaFree(indexer_scores_);
+    if (attn_scratch_ != nullptr) cudaFree(attn_scratch_);
     if (block_table_device_ != nullptr) cudaFree(block_table_device_);
     if (batch_.base != nullptr) cudaFree(batch_.base);
     for (const auto& [seq, history] : ple_history_device_) cudaFree(history);
@@ -1112,6 +1113,9 @@ class CudaLayerOps final : public LayerOps {
   float* indexer_k_ = nullptr;     // indexer_dim, raw (not normed or rotated)
   float* pooled_keys_ = nullptr;   // indexer_capacity_ * indexer_dim
   float* indexer_scores_ = nullptr;  // indexer_capacity_
+  // Decoded K/V of the attended tokens for paged attention: the query heads of
+  // one KV head share the decode. 2 * kv_heads * kMaxAttended * head_dim.
+  float* attn_scratch_ = nullptr;
   std::uint32_t indexer_capacity_ = 0;
   BlockTableEntry* block_table_device_ = nullptr;  // paged-attention table staging
   std::uint32_t block_table_capacity_ = 0;
@@ -1301,6 +1305,14 @@ void CudaLayerOps::allocate_scratch() {
 
   ple_emb_host_.assign(static_cast<std::size_t>(plan_.ple_head_dim) * plan_.ple_heads, 0.0f);
   ensure_residual(1);
+
+  const std::uint64_t attended_max =
+      static_cast<std::uint64_t>(kTopIndexerBlocks) * kIndexerBlockTokens +
+      kIndexerBlockTokens;
+  CUDA_CHECK(cudaMalloc(
+      reinterpret_cast<void**>(&attn_scratch_),
+      2 * static_cast<std::uint64_t>(plan_.kv_heads) * attended_max *
+          plan_.head_dim * sizeof(float)));
 }
 
 void CudaLayerOps::ensure_residual(std::uint32_t tokens) {
@@ -2063,7 +2075,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
     paged_sparse_attn(q, table.data(), block_table_device_, static_cast<std::uint32_t>(table.size()),
                       selection, layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
                       seq_len, plan_.q_heads, plan_.kv_heads, plan_.head_dim,
-                      layout_.rows, attn_out, stream_);
+                      layout_.rows, attn_scratch_, attn_out, stream_);
     if (last) dump("attn_pregate-" + std::to_string(ctx.layer), attn_out, plan_.q_dim());
     gate_attention_kernel<<<(q_heads * head_dim + kThreads - 1) / kThreads, kThreads, 0,
                             stream_>>>(attn_out, q_gate, q_heads * head_dim);
@@ -2201,7 +2213,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
                       static_cast<std::uint32_t>(table.size()), selection,
                       layout_.gpu_pool, layout_.host_pool, layout_.gpu_block_bytes,
                       seq_len, plan_.q_heads, plan_.kv_heads, plan_.head_dim,
-                      layout_.rows, attn_out_, stream_);
+                      layout_.rows, attn_scratch_, attn_out_, stream_);
 
     if (t + 1 == ctx.tokens.size()) {
       dump("attn_pregate-" + std::to_string(ctx.layer), attn_out_, plan_.q_dim());
