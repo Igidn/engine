@@ -34,11 +34,13 @@ namespace {
 constexpr int kThreads = 256;
 constexpr int kMaxGdnHeadDim = 128;
 
-// Temporary A/B switch for the chunked-prefill work: ENGINE_PREFILL_BATCH=0
-// keeps the token-serial path so the two can be diffed on the same prompt.
-bool batched_prefill() {
+// The 64-token-wide matmul tile only pays off once a chunk is wide enough;
+// below that the token-serial GEMV path does less total work. ENGINE_PREFILL_BATCH=0
+// keeps the token-serial path for A/B runs.
+bool batched_prefill(std::size_t tokens) {
   const char* flag = std::getenv("ENGINE_PREFILL_BATCH");
-  return flag == nullptr || std::string(flag) != "0";
+  if (flag != nullptr && std::string(flag) == "0") return false;
+  return tokens >= 16;
 }
 
 #define CUDA_CHECK(expr)                                                       \
@@ -1586,7 +1588,7 @@ void CudaLayerOps::gdn_layer_prefill(LayerContext& ctx) {
 }
 
 void CudaLayerOps::gdn_layer(LayerContext& ctx) {
-  if (!ctx.decode && ctx.tokens.size() > 1 && batched_prefill()) {
+  if (!ctx.decode && batched_prefill(ctx.tokens.size())) {
     gdn_layer_prefill(ctx);
     return;
   }
@@ -1826,7 +1828,7 @@ std::vector<IndexerSelection> CudaLayerOps::qsa_layer_prefill(LayerContext& ctx)
 }
 
 std::vector<IndexerSelection> CudaLayerOps::qsa_layer(LayerContext& ctx) {
-  if (!ctx.decode && ctx.tokens.size() > 1 && batched_prefill()) return qsa_layer_prefill(ctx);
+  if (!ctx.decode && batched_prefill(ctx.tokens.size())) return qsa_layer_prefill(ctx);
   const CudaLayerPlan& layer = plan_.layer(ctx.layer);
   tokens_in_step_ = static_cast<std::uint32_t>(ctx.tokens.size());
   if (ctx.layer == 0) {
@@ -2056,7 +2058,7 @@ void CudaLayerOps::moe_prefill(LayerContext& ctx) {
 }
 
 void CudaLayerOps::moe(LayerContext& ctx) {
-  if (!ctx.decode && ctx.tokens.size() > 1 && batched_prefill()) {
+  if (!ctx.decode && batched_prefill(ctx.tokens.size())) {
     moe_prefill(ctx);
     return;
   }
