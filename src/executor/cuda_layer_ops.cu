@@ -769,7 +769,7 @@ class CudaLayerOps final : public LayerOps {
   void run_moe(const CudaMoePlan& moe, const float* x);
   void dump(const std::string& name, const float* device_data, std::size_t count);
   void ple_mix(SeqId seq, TokenId token, const CudaPlePlan& ple, float* residual);
-  void ple_rows(SeqId seq, TokenId token);
+  void ple_rows(SeqId seq, TokenId token, float* host_out);
 
   // Batched prefill path: every per-token buffer above gets a `tokens`-wide
   // slice in one arena, so a chunk runs its dense projections as matmuls while
