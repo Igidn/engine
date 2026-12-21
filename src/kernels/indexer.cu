@@ -47,13 +47,20 @@ __global__ void indexer_pool_kernel(
   const int first = block * static_cast<int>(kIndexerBlockTokens);
   extern __shared__ float key[];
   __shared__ float reduction[kThreads];
+  __shared__ const std::uint8_t* member_rows[kIndexerBlockTokens];
+
+  // Resolve the members' token rows once per block instead of once per
+  // (dimension, member); the per-dimension sum keeps its member order.
+  if (threadIdx.x < static_cast<int>(kIndexerBlockTokens))
+    member_rows[threadIdx.x] = token_row(table, gpu_pool, host_pool, block_bytes, rows,
+                                        first + static_cast<int>(threadIdx.x));
+  __syncthreads();
 
   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
     float sum = 0.0f;
     for (int member = 0; member < static_cast<int>(kIndexerBlockTokens); ++member) {
-      const std::uint8_t* row =
-          token_row(table, gpu_pool, host_pool, block_bytes, rows, first + member);
-      sum += Codec::element(row, rows.indexer_offset() + static_cast<std::uint32_t>(d));
+      sum += Codec::element(member_rows[member],
+                            rows.indexer_offset() + static_cast<std::uint32_t>(d));
     }
     key[d] = sum / static_cast<float>(kIndexerBlockTokens);
   }
