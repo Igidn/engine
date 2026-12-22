@@ -1,0 +1,102 @@
+{
+  "entries": 15,
+  "compared_entries": 1,
+  "missing_entries": 14,
+  "mismatched_entries": 0,
+  "tokens": 8,
+  "top1_match": 1.0,
+  "kl": 0.47934184238420224,
+  "kl_median": 0.14332550329177632,
+  "topk_overlap": 0.725,
+  "per_entry": [
+    {
+      "id": "long-needle-8k",
+      "status": "missing"
+    },
+    {
+      "id": "long-needle-32k",
+      "status": "compared",
+      "tokens": 8,
+      "teacher_forced": true,
+      "top1_match": 1.0,
+      "kl": 0.47934184238420224,
+      "topk_overlap": 0.725,
+      "per_position": {
+        "kl": [
+          0.28886640501898564,
+          1.2525283096785356,
+          0.011850319581488461,
+          0.00024162398729386355,
+          0.00018910587345266378,
+          1.459834936437701e-05,
+          0.27480068700206417,
+          2.0062436895824334
+        ],
+        "topk_overlap": [
+          0.75,
+          0.45,
+          0.8,
+          0.85,
+          0.85,
+          0.85,
+          0.7,
+          0.55
+        ]
+      },
+      "finish_reason": "eos",
+      "length_truncated": false
+    },
+    {
+      "id": "long-chat-recall",
+      "status": "missing"
+    },
+    {
+      "id": "chat-math-arith",
+      "status": "missing"
+    },
+    {
+      "id": "chat-math-word",
+      "status": "missing"
+    },
+    {
+      "id": "chat-code-fib",
+      "status": "missing"
+    },
+    {
+      "id": "chat-code-explain",
+      "status": "missing"
+    },
+    {
+      "id": "chat-reasoning-count",
+      "status": "missing"
+    },
+    {
+      "id": "chat-multi-turn",
+      "status": "missing"
+    },
+    {
+      "id": "chat-capital",
+      "status": "missing"
+    },
+    {
+      "id": "raw-capital",
+      "status": "missing"
+    },
+    {
+      "id": "raw-arith-fewshot",
+      "status": "missing"
+    },
+    {
+      "id": "raw-code-fib",
+      "status": "missing"
+    },
+    {
+      "id": "raw-counting",
+      "status": "missing"
+    },
+    {
+      "id": "raw-json",
+      "status": "missing"
+    }
+  ]
+}

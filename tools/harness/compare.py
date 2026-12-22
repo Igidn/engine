@@ -15,6 +15,10 @@ per entry and in aggregate:
 - ``topk_overlap``: mean fraction of the reference's top-k tokens that the
   engine also ranks in its top-k.
 
+Per compared entry the report also carries ``per_position``: the per-token KL
+and top-k overlap arrays (``None`` where a side has no distribution), indexed
+like the reference's tokens so two reports can be paired position by position.
+
 ``teacher_forced`` is copied from engine records that replay the reference's
 own token prefix: their per-position distributions are comparable even when
 the free-running greedy streams diverge.
@@ -175,8 +179,11 @@ def compare_golden(engine_out: dict[str, dict] | list[dict], golden: list[dict],
         engine_tokens = engine.get("generated_tokens", [])
         compared = min(len(reference_tokens), len(engine_tokens))
 
-        entry_divergences = []
-        entry_overlaps = []
+        # One slot per compared position, None where either side has no
+        # distribution: the arrays stay index-aligned with the reference so a
+        # consumer can pair them position by position (gate.py does).
+        kl_positions: list[float | None] = []
+        overlap_positions: list[float | None] = []
         hits = 0
         for index in range(compared):
             ref_token = reference_tokens[index]
@@ -186,9 +193,15 @@ def compare_golden(engine_out: dict[str, dict] | list[dict], golden: list[dict],
             ref_dist = _reference_distribution(ref_token)
             eng_dist = _engine_distribution(eng_token, len(ref_dist))
             if ref_dist and eng_dist:
-                entry_divergences.append(kl_divergence(ref_dist, eng_dist, epsilon))
-                entry_overlaps.append(
+                kl_positions.append(kl_divergence(ref_dist, eng_dist, epsilon))
+                overlap_positions.append(
                     len(ref_dist.keys() & eng_dist.keys()) / len(ref_dist))
+            else:
+                kl_positions.append(None)
+                overlap_positions.append(None)
+
+        entry_divergences = [value for value in kl_positions if value is not None]
+        entry_overlaps = [value for value in overlap_positions if value is not None]
 
         total_tokens += compared
         top1_hits += hits
@@ -202,6 +215,7 @@ def compare_golden(engine_out: dict[str, dict] | list[dict], golden: list[dict],
             "top1_match": hits / compared if compared else None,
             "kl": statistics.fmean(entry_divergences) if entry_divergences else None,
             "topk_overlap": statistics.fmean(entry_overlaps) if entry_overlaps else None,
+            "per_position": {"kl": kl_positions, "topk_overlap": overlap_positions},
             "finish_reason": reference.get("finish_reason"),
             "length_truncated": reference.get("finish_reason") in ("length", "limit"),
         })

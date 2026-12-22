@@ -166,7 +166,9 @@ int main(int argc, char** argv) {
   const int n_vocab = llama_vocab_n_tokens(vocab);
   std::string out = "{\"id\": ";
   append_json_string(out, entry_id);
-  out += ", \"generated_tokens\": [";
+  // The reference replays the golden prompt and continuation, so its stream is
+  // comparable position by position: mark it teacher-forced like the engine.
+  out += ", \"teacher_forced\": true, \"generated_tokens\": [";
   bool first = true;
   for (std::size_t i = prompt_ids.size() - 1; i + 1 < all.size(); ++i) {
     const float* row = llama_get_logits_ith(ctx, static_cast<int32_t>(i));

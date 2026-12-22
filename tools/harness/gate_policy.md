@@ -39,6 +39,17 @@ not treating the capture as bit-exact truth: the engine has been measured to
 be at least as accurate as ggml's CUDA kernels (its host reference is an exact
 float64 dot, while ggml's CUDA dot products deviate 0.2-3% on the same rows).
 
+The oracle's per-position values reach `gate.py` through the reports committed
+under `tools/harness/oracle` (`v100_<entry>_report.json`), not through
+hand-copied thresholds - no number in the gate can drift from the measurement.
+Regenerate them after a new oracle run with:
+
+```
+python3 tools/harness/compare.py --golden tools/golden/dataset \
+  --engine tools/harness/oracle/v100_<entry>.jsonl \
+  --report tools/harness/oracle/v100_<entry>_report.json --allow-missing
+```
+
 ## Tier E - exact gate (order-preserving changes)
 
 *Definition*: for every output element the sequence of visited inputs, their
@@ -75,24 +86,64 @@ activations, vector loads that give a thread a contiguous chunk.
    measured value (Round 10, 56.52%); a statistical change may not fall below
    it. Smoke KL is reported but not gated (its mean is dominated by near-tie
    entries; the median is the useful number).
-3. Long entries, per entry, **teacher-forced**: top-1 >= **95%**, KL mean <=
-   the V100 oracle's own KL against the capture, and top-k overlap >= the
-   oracle's:
+3. Long entries, per entry, **teacher-forced**: top-1 >= **95%**, plus a
+   **paired per-position comparison against the V100 oracle** (the same rule
+   for every entry):
 
-   | entry | KL mean threshold | top-k overlap floor | basis |
-   |---|---:|---:|---|
-   | long-needle-8k | 0.43 | 0.77 | llama.cpp V100 vs T4 golden, measured above |
-   | long-chat-recall | 0.01 | 0.90 | same |
-   | long-needle-32k | 0.48 | 0.72 | same |
+   - *Sign test on KL*: pair the candidate's per-position KL with the
+     oracle's at the same position, drop ties (|difference| <= 1e-3), and
+     count the positions where the candidate is worse. Fail when the
+     one-sided exact binomial p-value is below **0.05**.
+   - *Gross-error cap*: fail when the candidate's total KL exceeds **2x**
+     the oracle's.
+   - *Sign test on top-k overlap*: the same test with "worse" meaning lower
+     overlap (ties at 1e-9).
 
-   In words: a V100 kernel change may not be further from the T4 capture than
-   llama.cpp itself is on the same V100, by KL or by top-k agreement. If a
-   future oracle run changes these numbers, the table moves with it; the
-   numbers are recorded, not guessed. The overlap floors are the oracle's
-   measured values rounded down to two decimals (higher is better, so rounding
-   down is the permissive side, mirroring the KL budgets rounded up).
+   In words: a V100 kernel change may not be demonstrably further from the
+   T4 capture than llama.cpp itself is on the same V100. The oracle's own
+   values score p = 1.0 on both tests and a total-KL ratio of 1.0 against
+   the 2.0 cap - the maximum margin the test can give.
 
 4. Perf: a same-machine A/B shows an improvement worth keeping.
+
+### Why the mean-KL budget was replaced (Round 16)
+
+The old rule was "per-entry KL mean <= the oracle's measured KL mean" (0.43
+/ 0.01 / 0.48). Its flaw is structural, not a matter of sample size: the
+budget *is* the oracle's own point estimate, so under the null a correct
+candidate lands above it with probability ~1/2. The gate was a coin flip by
+construction, and longer entries only sharpen the coin.
+
+`long-needle-32k` makes this concrete: the golden entry ends at eos after 8
+tokens (the sample cannot be extended without recapturing the golden), and
+its per-position KL spans five orders of magnitude (1e-5 to 2.0) - three
+positions carry essentially all of the mean. The oracle itself measured
+0.4793 against the 0.48 budget, and two candidates with byte-identical
+output (the fp16 tensor-core matmul and the split value pass) were rejected
+by it while their per-position profile was better than the oracle's at as
+many positions as it was worse.
+
+The paired test uses what the entry does have: each position is compared
+against the oracle at the *same* position, so the capture's own near-tie at
+that position cancels out. A sign test is used rather than Wilcoxon
+signed-rank or a paired t-test because the *magnitudes* of per-position KL
+are not comparable across positions - a rank or sum statistic is dominated
+by the one position where both implementations diverge most, which is
+exactly the position that carries no information about which one is
+closer. With 8 pairs the smallest attainable p-value is 1/256 (all eight
+worse); 7/8 scores 0.035 and fails, 6/8 scores 0.145 and passes. That is
+the honest power of 8 samples: the entry can only support a gross-error
+check, and the 48-token and 20-token entries carry the statistical weight.
+The 2x cap on the total KL supplies the magnitude bound the sign test
+lacks - a candidate that trades one catastrophic position for several tiny
+improvements is rejected on the total even when its sign count is balanced.
+
+By construction the test rejects a correct candidate with probability
+<= 0.05 (exact binomial), whatever the entry length. `test_gate.py` pins
+both directions: the oracle's own profile passes, a balanced difference
+passes, a systematically or grossly worse one fails, and the overlap and
+top-1 rules fail when they should.
+
 
 ### Why teacher-forced, not the free-running stream
 
@@ -141,6 +192,8 @@ python3 tools/harness/compare.py --golden tools/golden/dataset \
   --engine out_8k.jsonl --report long8k_report.json
 python3 tools/harness/gate.py --suite long --report long8k_report.json
 ```
+
+`gate.py`'s own tests: `python3 tools/harness/test_gate.py`.
 
 A Tier-S change that fails the statistical gate is reverted (see `34b57ce`,
 the chunked GEMV), not tuned until it passes by accident.

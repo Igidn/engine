@@ -1,0 +1,126 @@
+{
+  "entries": 15,
+  "compared_entries": 1,
+  "missing_entries": 14,
+  "mismatched_entries": 0,
+  "tokens": 20,
+  "top1_match": 1.0,
+  "kl": 0.007014236786321665,
+  "kl_median": 0.00021035863310401876,
+  "topk_overlap": 0.9075,
+  "per_entry": [
+    {
+      "id": "long-needle-8k",
+      "status": "missing"
+    },
+    {
+      "id": "long-needle-32k",
+      "status": "missing"
+    },
+    {
+      "id": "long-chat-recall",
+      "status": "compared",
+      "tokens": 20,
+      "teacher_forced": true,
+      "top1_match": 1.0,
+      "kl": 0.007014236786321665,
+      "topk_overlap": 0.9075,
+      "per_position": {
+        "kl": [
+          0.02546527938902397,
+          0.05000106054045757,
+          0.008780630488299229,
+          0.00538740944535414,
+          0.00030856286069408227,
+          0.02957914950316426,
+          0.013806905920093756,
+          0.0030374370408348225,
+          0.0009568522751536802,
+          3.1076545779745066e-05,
+          1.4133677722207e-06,
+          1.4656776020974724e-05,
+          6.224053999347765e-06,
+          3.0228982847030063e-05,
+          0.00011215440551395524,
+          0.0027412185533013675,
+          1.2783445108287106e-06,
+          6.657380752739068e-06,
+          5.385740222175837e-07,
+          1.6001278837354077e-05
+        ],
+        "topk_overlap": [
+          0.7,
+          0.9,
+          0.95,
+          0.95,
+          0.95,
+          0.9,
+          0.9,
+          0.95,
+          0.85,
+          0.9,
+          0.9,
+          0.95,
+          0.9,
+          0.9,
+          0.95,
+          0.95,
+          0.9,
+          0.85,
+          0.95,
+          0.95
+        ]
+      },
+      "finish_reason": "stop",
+      "length_truncated": false
+    },
+    {
+      "id": "chat-math-arith",
+      "status": "missing"
+    },
+    {
+      "id": "chat-math-word",
+      "status": "missing"
+    },
+    {
+      "id": "chat-code-fib",
+      "status": "missing"
+    },
+    {
+      "id": "chat-code-explain",
+      "status": "missing"
+    },
+    {
+      "id": "chat-reasoning-count",
+      "status": "missing"
+    },
+    {
+      "id": "chat-multi-turn",
+      "status": "missing"
+    },
+    {
+      "id": "chat-capital",
+      "status": "missing"
+    },
+    {
+      "id": "raw-capital",
+      "status": "missing"
+    },
+    {
+      "id": "raw-arith-fewshot",
+      "status": "missing"
+    },
+    {
+      "id": "raw-code-fib",
+      "status": "missing"
+    },
+    {
+      "id": "raw-counting",
+      "status": "missing"
+    },
+    {
+      "id": "raw-json",
+      "status": "missing"
+    }
+  ]
+}

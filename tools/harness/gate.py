@@ -5,10 +5,15 @@ Reads the JSON written by ``compare.py --report`` and enforces, per
 ``tools/harness/gate_policy.md``:
 
 - ``--suite smoke``: aggregate top-1 >= 0.5652 (the exact-order floor).
-- ``--suite long``: per teacher-forced entry top-1 >= 0.95, KL mean <= the
-  V100 oracle threshold for that entry, and top-k overlap >= the oracle's.
-  Free-running entries are informational only: their greedy streams are
-  chaotic under any perturbation.
+- ``--suite long``: per teacher-forced entry top-1 >= 0.95, plus a paired
+  per-position comparison against the V100 oracle: a one-sided exact sign
+  test on the KL and on the top-k overlap (fail when the candidate is worse
+  at significantly more positions, alpha 0.05), and a gross-error cap on the
+  total KL (2x the oracle's). Free-running entries are informational only:
+  their greedy streams are chaotic under any perturbation.
+
+The oracle's per-position values come from the reports under
+``tools/harness/reports/oracle``, so no threshold is a hand-copied number.
 
 Exit status is non-zero when a gate fails or when no teacher-forced entry was
 compared. Missing entries (not run in this invocation) are reported but only
@@ -19,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import statistics
 import sys
 from pathlib import Path
 
@@ -26,24 +33,20 @@ SMOKE_TOP1_FLOOR = 568 / 1005  # 0.565174: the exact-order engine's best measure
 # value (Round 10), 56.52%. The exact ratio, not the rounded percentage: the
 # baseline build scores exactly this, and a rounded-up 0.5652 fails it.
 
-# KL mean budget per long entry: the measured llama.cpp-on-V100 deviation from
-# the T4 capture (tools/harness/v100_reference.cpp). Update together with the
-# table in gate_policy.md when the oracle is re-measured.
-LONG_KL_BUDGET = {
-    "long-needle-8k": 0.43,
-    "long-chat-recall": 0.01,
-    "long-needle-32k": 0.48,
-}
 LONG_TOP1_FLOOR = 0.95
 
-# Top-k overlap floor per long entry: the measured overlap of the V100 oracle
-# (llama.cpp on the V100, teacher-forced) with the T4 capture, rounded down to
-# two decimals. Higher is better, so rounding down is the permissive side.
-LONG_OVERLAP_FLOOR = {
-    "long-needle-8k": 0.77,   # oracle 0.779167
-    "long-chat-recall": 0.90,  # oracle 0.9075
-    "long-needle-32k": 0.72,   # oracle 0.725
-}
+ORACLE_DIR = Path(__file__).resolve().parent / "oracle"
+
+# Paired per-position test against the oracle. The test controls the false
+# rejection rate at PAIRED_ALPHA by construction, whatever the entry length:
+# under the null (candidate exchangeable with the oracle) the sign test
+# rejects with probability <= alpha. That is the property the old
+# "mean KL <= the oracle's own mean" rule lacked - it rejected a correct
+# candidate with probability ~1/2, and long-needle-32k has only 8 tokens.
+PAIRED_ALPHA = 0.05
+KL_TIE_EPSILON = 1e-3      # per-position KL below this is indistinguishable on both sides
+OVERLAP_TIE_EPSILON = 1e-9
+KL_SUM_RATIO_CAP = 2.0     # gross-error cap: total KL against 2x the oracle's
 
 
 def check_smoke(report: dict) -> list[str]:
@@ -54,6 +57,46 @@ def check_smoke(report: dict) -> list[str]:
     if top1 < SMOKE_TOP1_FLOOR:
         failures.append(f"smoke: top-1 {top1:.4f} < floor {SMOKE_TOP1_FLOOR:.4f}")
     return failures
+
+
+def _mean(values: list[float | None]) -> float:
+    present = [value for value in values if value is not None]
+    return statistics.fmean(present) if present else math.nan
+
+
+def sign_test(candidate: list[float], oracle: list[float],
+              tie_epsilon: float, lower_is_better: bool) -> dict:
+    """One-sided exact sign test on paired values.
+
+    Counts the positions where the candidate is worse than the oracle; ties
+    (|difference| <= tie_epsilon) are dropped, which is the conservative
+    choice: it shrinks the sample instead of inflating the evidence.
+    """
+    worse = better = tied = 0
+    for mine, theirs in zip(candidate, oracle):
+        if mine is None or theirs is None:
+            continue
+        delta = (mine - theirs) if lower_is_better else (theirs - mine)
+        if abs(delta) <= tie_epsilon:
+            tied += 1
+        elif delta > 0:
+            worse += 1
+        else:
+            better += 1
+    effective = worse + better
+    tail = sum(math.comb(effective, k) for k in range(worse, effective + 1))
+    p_value = tail / 2 ** effective if effective else 1.0
+    return {"worse": worse, "better": better, "tied": tied, "p_value": p_value}
+
+
+def load_oracle(entry_id: str) -> dict | None:
+    path = ORACLE_DIR / f"v100_{entry_id}_report.json"
+    if not path.is_file():
+        return None
+    for entry in json.loads(path.read_text(encoding="utf-8")).get("per_entry", []):
+        if entry.get("id") == entry_id and entry.get("status") == "compared":
+            return entry
+    return None
 
 
 def check_long(report: dict) -> list[str]:
@@ -76,20 +119,63 @@ def check_long(report: dict) -> list[str]:
             failures.append(
                 f"{entry_id}: top-1 {top1 if top1 is None else f'{top1:.4f}'} "
                 f"< floor {LONG_TOP1_FLOOR:.2f}")
-        budget = LONG_KL_BUDGET.get(entry_id)
-        if budget is None:
-            failures.append(f"{entry_id}: no KL budget documented for this entry")
-        elif kl is None or kl > budget:
+
+        oracle = load_oracle(entry_id)
+        if oracle is None:
             failures.append(
-                f"{entry_id}: KL mean {kl if kl is None else f'{kl:.4f}'} > budget {budget:.2f}")
-        overlap_floor = LONG_OVERLAP_FLOOR.get(entry_id)
-        if overlap_floor is None:
-            failures.append(f"{entry_id}: no top-k overlap floor documented for this entry")
-        elif overlap is None or overlap < overlap_floor:
+                f"{entry_id}: no oracle report (expected "
+                f"{ORACLE_DIR / f'v100_{entry_id}_report.json'})")
+            continue
+        positions = entry.get("per_position") or {}
+        oracle_positions = oracle.get("per_position") or {}
+        candidate_kl = positions.get("kl") or []
+        oracle_kl = oracle_positions.get("kl") or []
+        candidate_overlap = positions.get("topk_overlap") or []
+        oracle_overlap = oracle_positions.get("topk_overlap") or []
+        if not candidate_kl or not oracle_kl:
+            failures.append(f"{entry_id}: no per-position KL to compare with the oracle")
+            continue
+        if len(candidate_kl) != len(oracle_kl):
             failures.append(
-                f"{entry_id}: top-k overlap "
-                f"{overlap if overlap is None else f'{overlap:.4f}'} "
-                f"< floor {overlap_floor:.2f}")
+                f"{entry_id}: {len(candidate_kl)} positions vs the oracle's "
+                f"{len(oracle_kl)}; the entry changed, re-measure the oracle")
+            continue
+
+        kl_test = sign_test(candidate_kl, oracle_kl, KL_TIE_EPSILON, lower_is_better=True)
+        oracle_sum = math.fsum(value for value in oracle_kl if value is not None)
+        candidate_sum = math.fsum(value for value in candidate_kl if value is not None)
+        ratio = candidate_sum / oracle_sum if oracle_sum else math.inf
+        print(f"info {entry_id}: KL mean {_mean(candidate_kl):.4f} "
+              f"(oracle {_mean(oracle_kl):.4f}), "
+              f"positions worse/better/tied {kl_test['worse']}/{kl_test['better']}/{kl_test['tied']}, "
+              f"sign-test p {kl_test['p_value']:.4f}, "
+              f"total-KL ratio {ratio:.2f} of cap {KL_SUM_RATIO_CAP:.1f}")
+        if kl_test["p_value"] < PAIRED_ALPHA:
+            failures.append(
+                f"{entry_id}: KL worse than the oracle at {kl_test['worse']} of "
+                f"{kl_test['worse'] + kl_test['better']} positions "
+                f"(sign-test p {kl_test['p_value']:.4f} < {PAIRED_ALPHA})")
+        if ratio > KL_SUM_RATIO_CAP:
+            failures.append(
+                f"{entry_id}: total KL {ratio:.2f}x the oracle's > cap "
+                f"{KL_SUM_RATIO_CAP:.1f}")
+
+        if candidate_overlap and oracle_overlap and len(candidate_overlap) == len(oracle_overlap):
+            overlap_test = sign_test(candidate_overlap, oracle_overlap,
+                                     OVERLAP_TIE_EPSILON, lower_is_better=False)
+            print(f"info {entry_id}: overlap mean {_mean(candidate_overlap):.4f} "
+                  f"(oracle {_mean(oracle_overlap):.4f}), "
+                  f"positions worse/better/tied "
+                  f"{overlap_test['worse']}/{overlap_test['better']}/{overlap_test['tied']}, "
+                  f"sign-test p {overlap_test['p_value']:.4f}")
+            if overlap_test["p_value"] < PAIRED_ALPHA:
+                failures.append(
+                    f"{entry_id}: overlap below the oracle at "
+                    f"{overlap_test['worse']} of "
+                    f"{overlap_test['worse'] + overlap_test['better']} positions "
+                    f"(sign-test p {overlap_test['p_value']:.4f} < {PAIRED_ALPHA})")
+        else:
+            failures.append(f"{entry_id}: no per-position overlap to compare with the oracle")
     if teacher_forced == 0:
         failures.append("long: no teacher-forced entry compared")
     return failures
