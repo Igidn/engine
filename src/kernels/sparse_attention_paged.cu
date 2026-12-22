@@ -10,8 +10,9 @@
 // so results are bit-identical to it.
 //
 // The score pass (one serial dot per attended token) is spread over up to
-// kAttnSplitGroups blocks per head; the max/exp/sum/normalize and the value
-// pass stay in one block per head, in the original order.
+// kAttnSplitGroups blocks per head and reads keys and queries four floats at a
+// time while keeping the per-element order; the max/exp/sum/normalize and the
+// value pass stay in one block per head, in the original order.
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -145,6 +146,42 @@ __global__ void paged_sparse_attn_score_kernel(const float* q, int count,
   }
 }
 
+// Same as the scalar score kernel, but the key and query loads are float4.
+// The four products of a vector are still added one at a time in dimension
+// order, so the accumulated value is bit-identical; only the loads widen.
+__global__ void paged_sparse_attn_score_vec4_kernel(const float* q, int count,
+                                                    int q_heads, int kv_heads,
+                                                    int head_dim,
+                                                    const float* k_scratch,
+                                                    float* scores) {
+  const int head = blockIdx.x;
+  const int groups = gridDim.y;
+  const int group = blockIdx.y;
+  const int group_heads = q_heads / kv_heads;
+  const int kv_head = head / group_heads;
+  const int chunk = (count + groups - 1) / groups;
+  const int first = group * chunk;
+  const int last = min(count, first + chunk);
+  const float* k_base =
+      k_scratch + static_cast<std::int64_t>(kv_head) * count * head_dim;
+  const float4* query = reinterpret_cast<const float4*>(q + head * head_dim);
+  const float scale = rsqrtf(static_cast<float>(head_dim));
+  for (int i = first + threadIdx.x; i < last; i += blockDim.x) {
+    const float4* key = reinterpret_cast<const float4*>(
+        k_base + static_cast<std::int64_t>(i) * head_dim);
+    float dot = 0.0f;
+    for (int d = 0; d < head_dim / 4; ++d) {
+      const float4 k = key[d];
+      const float4 q4 = query[d];
+      dot += q4.x * k.x;
+      dot += q4.y * k.y;
+      dot += q4.z * k.z;
+      dot += q4.w * k.w;
+    }
+    scores[static_cast<std::int64_t>(head) * count + i] = dot * scale;
+  }
+}
+
 // One block per query head: max, exp, sum, normalize and the value pass over
 // the attended tokens, in the original order. The per-token scores come from
 // the score kernel; each thread only reduces the entries it wrote.
@@ -243,8 +280,21 @@ void paged_sparse_attn(const float* q, const BlockTableEntry* table,
     float* scores =
         v_scratch + static_cast<std::int64_t>(kv_heads_int) * count * head_dim_int;
     const dim3 score_grid(q_heads, static_cast<unsigned>(groups));
-    paged_sparse_attn_score_kernel<<<score_grid, kThreads, 0, cuda_stream>>>(
-        q, count, q_heads_int, kv_heads_int, head_dim_int, scratch, scores);
+    // The float4 score kernel is exact (same per-element order, wider loads)
+    // but needs 16-byte-aligned q and key rows: head_dim a multiple of four
+    // makes every row offset a multiple of four floats, and the buffers are
+    // checked here rather than assumed.
+    const bool vectorized =
+        head_dim_int % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(q) % 16 == 0 &&
+        reinterpret_cast<std::uintptr_t>(scratch) % 16 == 0;
+    if (vectorized) {
+      paged_sparse_attn_score_vec4_kernel<<<score_grid, kThreads, 0, cuda_stream>>>(
+          q, count, q_heads_int, kv_heads_int, head_dim_int, scratch, scores);
+    } else {
+      paged_sparse_attn_score_kernel<<<score_grid, kThreads, 0, cuda_stream>>>(
+          q, count, q_heads_int, kv_heads_int, head_dim_int, scratch, scores);
+    }
     paged_sparse_attn_value_kernel<<<q_heads_int, kThreads, 0, cuda_stream>>>(
         scores, count, q_heads_int, kv_heads_int, head_dim_int, v_scratch, out);
   } else if (cudaMemsetAsync(out, 0, static_cast<std::size_t>(q_heads) * head_dim *
